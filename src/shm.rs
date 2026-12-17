@@ -16,7 +16,7 @@ use ngx::ffi::{
 use ngx::ngx_string;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct WriteLock(*mut ngx_atomic_t);
@@ -709,20 +709,8 @@ unsafe extern "C" fn decisions_shm_zone_init(
     unsafe {
         if !data.is_null() {
             if decision_shm_layout_matches(data) {
+                // Old workers can still hold read locks. Only the next poller recovers a dead writer.
                 (*shm_zone).data = data;
-                let shm_data = data as *mut ShmData;
-                let poller_atomic = &*((&(*shm_data).poller_pid) as *const ngx_atomic_t
-                    as *const std::sync::atomic::AtomicIsize);
-                let pid = poller_atomic.load(Ordering::SeqCst);
-                // Keep the previous generation's poller claim while that PID is
-                // still alive so two pollers cannot overlap. New workers wait
-                // in the polling thread until `try_become_poller` succeeds.
-                if pid == 0 || !process_alive(pid as i32) {
-                    poller_atomic.store(0, Ordering::SeqCst);
-                    // Previous generation's poller is gone; drop a stale write lock
-                    // so lookups cannot spin forever after a mid-lock crash/kill.
-                    (*shm_data).lock = 0;
-                }
                 return NGX_OK as ngx_int_t;
             }
             crowdsec_error!(
@@ -1472,36 +1460,39 @@ pub fn try_become_poller() -> bool {
         None => return false,
     };
 
-    let my_pid = std::process::id() as isize;
-
-    unsafe {
-        let poller_atomic = &*((&(*shm_data).poller_pid) as *const ngx_atomic_t
-            as *const std::sync::atomic::AtomicIsize);
-
-        let current = poller_atomic.load(Ordering::SeqCst);
-        if current != 0 && current != my_pid && !process_alive(current as i32) {
-            if poller_atomic
-                .compare_exchange(current, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                // Same recovery as zone reuse: a killed poller may have left the
-                // writer bit set, which would spin every lookup until reload.
-                (*shm_data).lock = 0;
-            }
-        }
-
-        match poller_atomic.compare_exchange(0, my_pid, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => {
-                IS_POLLER.store(true, Ordering::SeqCst);
-                true
-            }
-            Err(existing) if existing == my_pid => {
-                IS_POLLER.store(true, Ordering::SeqCst);
-                true
-            }
-            Err(_) => false,
-        }
+    let claimed = unsafe {
+        claim_poller(
+            AtomicIsize::from_ptr((&raw mut (*shm_data).poller_pid).cast()),
+            AtomicUsize::from_ptr((&raw mut (*shm_data).lock).cast()),
+            std::process::id() as isize,
+        )
+    };
+    if claimed {
+        IS_POLLER.store(true, Ordering::SeqCst);
     }
+    claimed
+}
+
+fn claim_poller(owner: &AtomicIsize, lock: &AtomicUsize, pid: isize) -> bool {
+    let previous = owner.load(Ordering::SeqCst);
+    if previous == pid {
+        return true;
+    }
+    if previous != 0 && process_alive(previous as i32) {
+        return false;
+    }
+    // Claim directly so another worker cannot start writing before recovery finishes.
+    if owner
+        .compare_exchange(previous, pid, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    if previous != 0 {
+        // NGINX uses all ones for a writer. Every other value counts live readers.
+        let _ = lock.compare_exchange(usize::MAX, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    true
 }
 
 fn process_alive(pid: i32) -> bool {
@@ -1528,8 +1519,7 @@ pub fn release_poller() {
 
     let my_pid = std::process::id() as isize;
     unsafe {
-        let poller_atomic = &*((&(*shm_data).poller_pid) as *const ngx_atomic_t
-            as *const std::sync::atomic::AtomicIsize);
+        let poller_atomic = AtomicIsize::from_ptr((&raw mut (*shm_data).poller_pid).cast());
         let _ = poller_atomic.compare_exchange(my_pid, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
     IS_POLLER.store(false, Ordering::SeqCst);
@@ -1781,6 +1771,44 @@ pub fn metrics_prometheus_snapshot() -> MetricsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusing_a_zone_does_not_reset_active_readers() {
+        unsafe {
+            let mut zone: ngx_shm_zone_t = std::mem::zeroed();
+            let mut data: ShmData = std::mem::zeroed();
+            data.magic = SHM_MAGIC;
+            data.layout_version = SHM_LAYOUT_VERSION;
+            let lock = &raw mut data.lock;
+            ngx_rwlock_rlock(lock);
+            let old = (&raw mut data).cast();
+            assert_eq!(decisions_shm_zone_init(&mut zone, old), NGX_OK as ngx_int_t);
+            assert_eq!(zone.data, old);
+            ngx_rwlock_unlock(lock);
+            assert_eq!(data.lock, 0, "last reader must leave the zone unlocked");
+        }
+    }
+
+    #[test]
+    fn poller_takeover_releases_only_an_abandoned_writer() {
+        let owner = AtomicIsize::new(-1);
+        let lock = AtomicUsize::new(0);
+        let pid = std::process::id() as isize;
+        unsafe {
+            ngx_rwlock_rlock(lock.as_ptr().cast());
+            assert!(claim_poller(&owner, &lock, pid));
+            assert_eq!(lock.load(Ordering::SeqCst), 1);
+            ngx_rwlock_unlock(lock.as_ptr().cast());
+
+            ngx_rwlock_wlock(lock.as_ptr().cast());
+            assert!(!claim_poller(&owner, &lock, pid + 1));
+            assert_eq!(lock.load(Ordering::SeqCst), usize::MAX);
+            owner.store(-1, Ordering::SeqCst);
+            assert!(claim_poller(&owner, &lock, pid));
+            assert_eq!(owner.load(Ordering::SeqCst), pid);
+            assert_eq!(lock.load(Ordering::SeqCst), 0);
+        }
+    }
 
     #[test]
     fn metrics_shm_layout_fits_zone() {

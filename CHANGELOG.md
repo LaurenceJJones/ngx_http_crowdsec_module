@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-17
+
+Restart NGINX after replacing the module binary. The shared-memory layout and configuration are unchanged.
+
+### Fixed
+
+- Reloading NGINX or replacing a dead poller preserves active decision-cache readers. Resetting their count could leave the cache locked after the last reader finished.
+
+### Changed
+
+- Release builds now publish the tested container image and reuse the Ubuntu module from CI. The dependency audit and distribution builds run in parallel with the NGINX tests.
+
 ## [0.5.4] - 2026-12-17
 
 Restart NGINX after replacing the module binary. A configuration reload picks up subsequent template changes.
