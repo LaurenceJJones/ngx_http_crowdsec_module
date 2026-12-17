@@ -81,9 +81,10 @@ COPY tests/regression.py ./tests/regression.py
 COPY scripts/test-module.sh ./scripts/test-module.sh
 COPY templates ./templates
 
+ARG REGRESSION_ARGS
 RUN cargo test --manifest-path tests/unit/Cargo.toml --locked \
     && ./scripts/test-module.sh && cargo build --release --locked \
-    && python3 tests/regression.py
+    && python3 tests/regression.py ${REGRESSION_ARGS}
 
 # =============================================================================
 # Stage 3: Create the final runtime image

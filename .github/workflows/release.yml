@@ -5,51 +5,56 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
-  packages: write
-  checks: write
+  contents: read
 
 env:
   IMAGE: ghcr.io/laurencejjones/ngx-http-crowdsec-module
-  NGINX_VERSION: 1.30.3
 
 jobs:
   ci:
+    permissions:
+      contents: read
+      checks: write
     uses: ./.github/workflows/ci.yml
 
-  release:
-    needs: ci
+  trixie-module:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/login-action@v3
+      - name: Build and export Debian trixie nginx 1.26 module
+        run: ./scripts/build-debian-trixie-module.sh crowdsec-module:debian-trixie dist/ngx_http_crowdsec_module-debian-trixie-amd64.so
+      - uses: actions/upload-artifact@v7
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build image
+          name: release-trixie
+          path: dist/ngx_http_crowdsec_module-debian-trixie-amd64.so
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: [ci, trixie-module]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - name: Load tested image and assemble release files
         run: |
-          docker build --pull \
-            --build-arg NGINX_VERSION="$NGINX_VERSION" \
-            --tag "$IMAGE:${GITHUB_REF_NAME}" \
-            --file docker/Dockerfile .
-      - name: Export module and compatibility information
-        run: |
-          container=$(docker create "$IMAGE:${GITHUB_REF_NAME}")
+          docker load -i nginx-crowdsec.tar
+          docker tag nginx-crowdsec:test "$IMAGE:$GITHUB_REF_NAME"
+          version=$(docker run --rm --entrypoint nginx nginx-crowdsec:test -v 2>&1)
+          NGINX_VERSION=${version##*/}
+          [[ "$NGINX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           mkdir dist
+          mv ngx_http_crowdsec_module-ubuntu-noble-amd64.so dist/
+          mv ngx_http_crowdsec_module-debian-trixie-amd64.so dist/
+          container=$(docker create "$IMAGE:${GITHUB_REF_NAME}")
           docker cp "$container:/etc/nginx/modules/libngx_http_crowdsec_module.so" \
             "dist/ngx_http_crowdsec_module-nginx-${NGINX_VERSION}-debian-bookworm-amd64.so"
           docker rm "$container"
-          docker build -f docker/Dockerfile.ubuntu-module --target builder -t crowdsec-module:ubuntu-noble .
-          ubuntu_cid=$(docker create crowdsec-module:ubuntu-noble)
-          docker cp "$ubuntu_cid:/build/target/release/libngx_http_crowdsec_module.so" \
-            "dist/ngx_http_crowdsec_module-ubuntu-noble-amd64.so"
-          docker rm "$ubuntu_cid"
-          docker build -f docker/Dockerfile.debian-trixie-module --target builder -t crowdsec-module:debian-trixie .
-          trixie_cid=$(docker create crowdsec-module:debian-trixie)
-          docker cp "$trixie_cid:/build/target/release/libngx_http_crowdsec_module.so" \
-            "dist/ngx_http_crowdsec_module-debian-trixie-amd64.so"
-          docker rm "$trixie_cid"
           cat > dist/compatibility.txt <<EOF
           NGINX_VERSION=${NGINX_VERSION}
           DEBIAN_MODULE=ngx_http_crowdsec_module-nginx-${NGINX_VERSION}-debian-bookworm-amd64.so
@@ -61,7 +66,13 @@ jobs:
           docker run --rm --entrypoint nginx "$IMAGE:${GITHUB_REF_NAME}" -V \
             >> dist/compatibility.txt 2>&1
           cd dist
+          for module in *.so; do test -s "$module"; done
           sha256sum * > SHA256SUMS
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish container
         id: publish
         run: |
@@ -71,7 +82,7 @@ jobs:
             docker push "$IMAGE:latest"
             echo "stable=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true

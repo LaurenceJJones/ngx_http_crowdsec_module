@@ -8,49 +8,65 @@ on:
 
 permissions:
   contents: read
-  checks: write
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Audit Rust dependencies
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ github.token }}
+
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
-      - name: Audit Rust dependencies
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ github.token }}
-      - name: Build and test module image
-        run: docker build --pull --tag nginx-crowdsec:test --file docker/Dockerfile .
+      - name: Build and test module image with asynchronous verification
+        run: |
+          docker build --pull --add-host api.hcaptcha.com:127.0.0.1 \
+            --build-arg REGRESSION_ARGS=--captcha-stall \
+            --tag nginx-crowdsec:test --file docker/Dockerfile .
       - name: Inspect and proxy POST bodies with the default configuration
         run: ./scripts/test-appsec-proxy-post.sh nginx-crowdsec:test
-      - name: Build the test runner
-        run: |
-          docker build --pull --target rust-builder -t nginx-crowdsec:builder --file docker/Dockerfile .
-      - name: Run asynchronous verification regressions
-        run: docker run --rm --add-host api.hcaptcha.com:127.0.0.1 nginx-crowdsec:builder python3 tests/regression.py --captcha-stall
       - name: Validate NGINX and decision enforcement
         env:
           NGINX_CROWDSEC_IMAGE: nginx-crowdsec:test
         run: ./scripts/test-bats-ci.sh
+      - name: Save tested release image
+        if: github.ref_type == 'tag'
+        run: docker save -o nginx-crowdsec.tar nginx-crowdsec:test
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: release-image
+          path: nginx-crowdsec.tar
+          retention-days: 1
+          if-no-files-found: error
 
   ubuntu-module:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Build Ubuntu noble nginx 1.24 module
-        run: docker build --pull --file docker/Dockerfile.ubuntu-module --target builder --tag crowdsec-module:ubuntu-noble .
-      - name: Export module
+      - name: Build and export Ubuntu noble nginx 1.24 module
         run: |
-          mkdir -p dist
-          cid=$(docker create crowdsec-module:ubuntu-noble)
-          docker cp "$cid:/build/target/release/libngx_http_crowdsec_module.so" \
-            dist/ngx_http_crowdsec_module-ubuntu-noble-amd64.so
-          docker rm "$cid"
+          ./scripts/build-ubuntu-module.sh crowdsec-module:ubuntu-noble dist/ngx_http_crowdsec_module-ubuntu-noble-amd64.so
           test -s dist/ngx_http_crowdsec_module-ubuntu-noble-amd64.so
           file dist/ngx_http_crowdsec_module-ubuntu-noble-amd64.so
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: release-ubuntu
+          path: dist/ngx_http_crowdsec_module-ubuntu-noble-amd64.so
+          retention-days: 1
+          if-no-files-found: error

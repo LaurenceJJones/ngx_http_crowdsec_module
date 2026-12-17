@@ -6,7 +6,8 @@ Two layers: **CI** (fast, every push) and **hub AppSec** (full rule catalog, loc
 
 ```bash
 git submodule update --init --recursive   # bats-core, bats-support, bats-assert
-docker build -f docker/Dockerfile -t nginx-crowdsec:test .
+docker build --add-host api.hcaptcha.com:127.0.0.1 --build-arg REGRESSION_ARGS=--captcha-stall \
+  -f docker/Dockerfile -t nginx-crowdsec:test .
 ./scripts/test-appsec-proxy-post.sh nginx-crowdsec:test
 ./scripts/test-bats-ci.sh
 ```
@@ -59,7 +60,9 @@ docker run --rm nginx-crowdsec:builder ./scripts/test-module.sh
 
 The builder also runs `python3 tests/regression.py` against a real, single-worker nginx and local mock services. It checks valid captcha-session writes, AppSec captcha bans, slow verification, client disconnects, IP/CIDR expiry and overlapping decisions, startup recovery, metrics access controls and uploads, challenge containment, request targets, and template reloads. These regressions use no host bind mounts.
 
-CI also compiles the Ubuntu 24.04 apt (`nginx` 1.24) module image in a parallel job.
+CI runs the slow captcha check in the same builder pass by mapping the provider to a local test listener. The dependency audit and Ubuntu 24.04 module build run in parallel with the image tests.
+
+On release tags, Debian 13 builds in parallel too. The publishing job waits for all checks, then loads the tested image and packages the modules from the same workflow run. Intermediate artifacts expire after one day.
 
 ### Other checks (CI)
 
