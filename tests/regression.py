@@ -23,28 +23,52 @@ KEY = "0123456789abcdef" * 4
 slow_started = threading.Event()
 captcha_started = threading.Event()
 uploads = []
+appsec_targets = []
+appsec_connections = set()
+polls = []
+overlaps = [
+    dict(id=idx, value=ip, type="ban", duration="1h")
+    for idx, ip in enumerate(["198.51.100.5", "192.0.2.64/26"] * 2, start=1)
+]
 upload_lock = threading.Lock()
 
 
 class Mock(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
     def log_message(self, *_):
         pass
 
     def handle_request(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.path.startswith("/v1/decisions/stream"):
-            decisions = []
-            if "startup=true" in self.path:
+            startup = "startup=true" in self.path
+            polls.append(startup)
+            # Exhaust the configured retry budget before the first snapshot.
+            if len(polls) <= 2:
+                self.reply(503, b"{}")
+                return
+            if len(polls) == 4:
+                self.reply(200, b'{"new":[')  # Lost delta after the server advanced its cursor.
+                return
+            decisions, deleted = [], []
+            if startup:
+                decisions.extend(overlaps)
                 for ip, kind, duration in [
                     ("198.51.100.1", "ban", "1h"),
                     ("198.51.100.3", "captcha", "1h"),
+                    ("198.51.100.6", "ban", "0s"),
                     ("198.51.100.4", "ban", "2s"),
                     ("198.51.100.4", "captcha", "1h"),
                     ("203.0.113.0/24", "ban", "2s"),
                     ("203.0.113.0/24", "captcha", "1h"),
                 ]:
                     decisions.append(dict(value=ip, type=kind, duration=duration, origin="crowdsec"))
-            self.reply(200, json.dumps(dict(new=decisions, deleted=[])).encode())
+            elif len(polls) == 6:
+                deleted = overlaps[:2]
+                decisions.append(dict(id=5, value="198.51.100.7", type="ban", duration="1h"))
+            self.reply(200, json.dumps(dict(new=decisions, deleted=deleted)).encode())
         elif self.path == "/v1/usage-metrics":
             # Requests continue arriving while the bouncer waits for this ACK.
             time.sleep(0.25)
@@ -53,11 +77,17 @@ class Mock(BaseHTTPRequestHandler):
             self.reply(200, b"{}")
         elif self.path == "/appsec":
             uri = self.headers.get("X-Crowdsec-Appsec-Uri", "")
+            appsec_targets.append(uri)
+            appsec_connections.add(self.client_address)
             if uri.startswith("/slow"):
                 slow_started.set()
                 time.sleep(0.8)
             if uri.startswith("/waf-captcha"):
                 self.reply(403, b'{"action":"captcha"}')
+            elif uri == "/crowdsec-internal/challenge/allow":
+                self.reply(403, b'{"action":"allow"}')
+            elif uri == "/crowdsec-internal/challenge/submit":
+                self.reply(403, b'{"action":"challenge","http_status":200,"user_body_content":"ok"}')
             elif uri.startswith("/after-pass-ban"):
                 self.reply(403, b'{"action":"ban"}')
             elif uri.startswith("/after-pass-challenge"):
@@ -117,6 +147,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="crowdsec-regression-") as tmp:
         path = Path(tmp)
         path.chmod(0o755)
+        template = path / "reload.html"
+        template.write_text("first template")
         config = path / "nginx.conf"
         config.write_text(f"""
 load_module {ROOT}/target/release/libngx_http_crowdsec_module.so;
@@ -134,8 +166,11 @@ http {{
     crowdsec_url http://127.0.0.1:{port};
     crowdsec_api_key regression;
     crowdsec_poll_interval 1;
+    crowdsec_max_retries 1;
+    crowdsec_retry_interval 1;
     crowdsec_usage_metrics_interval 600;
     crowdsec_trusted_proxies 127.0.0.1;
+    crowdsec_bypass 192.0.2.20;
     crowdsec_appsec on;
     crowdsec_appsec_url http://127.0.0.1:{port}/appsec;
     crowdsec_appsec_timeout 2000;
@@ -149,10 +184,16 @@ http {{
     crowdsec_captcha_fail_open off;
     crowdsec_captcha_template {ROOT}/templates/captcha.html;
     server {{
-        listen 127.0.0.1:{nginx_port} http2;
+        listen 127.0.0.1:{nginx_port};
+        http2 on;
         location / {{ proxy_pass http://127.0.0.1:{port}; }}
         location /health {{ crowdsec off; return 200 'ok'; }}
-        location /metrics {{ crowdsec_metrics on; }}
+        location /metrics {{ crowdsec off; crowdsec_metrics on; }}
+        location /private-metrics {{ crowdsec off; crowdsec_metrics on; deny all; }}
+        location /reload {{
+            crowdsec_ban_template {template};
+            crowdsec_captcha_template {template};
+        }}
         location /waf-captcha {{ crowdsec_appsec_always on; proxy_pass http://127.0.0.1:{port}; }}
         location /waf-allow {{ crowdsec_appsec_always on; proxy_pass http://127.0.0.1:{port}; }}
     }}
@@ -188,7 +229,49 @@ http {{
             else:
                 raise AssertionError("stream decisions never arrived")
 
+            assert polls[:3] == [True, True, True], polls
+            assert request(ip="198.51.100.6")[0] == 200, "0s ban became permanent"
+            # The first complete delta after resync contains both deletions and a marker.
+            for _ in range(120):
+                assert request(ip="198.51.100.1")[0] == 403, "lost ban while resyncing"
+                if request(ip="198.51.100.7")[0] == 403:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError(f"stream delta never arrived: {polls}")
+            assert polls[3:6] == [False, True, False], polls
+            for ip in ["198.51.100.5", "192.0.2.65"]:
+                assert request(ip=ip)[0] == 403, "deleting one ban removed another"
+            print("PASS: stream recovers after startup failures and lost deltas and preserves overlapping bans", flush=True)
+
             assert request()[0] == 200
+            # CrowdSec 1.8.3 rejects absolute URLs and bare queries (crowdsec#4885).
+            appsec_connections.clear()
+            for target, expected in [
+                ("https://example.test/a%2Fb?x=1&x=2", "/a%2Fb?x=1&x=2"),
+                ("http://example.test:8080", "/"),
+                ("https://example.test?x=%2F&x=2", "/?x=%2F&x=2"),
+                ("/a%2Fb?x=1&x=2", "/a%2Fb?x=1&x=2"),
+            ]:
+                appsec_targets.clear()
+                assert request(target)[0] == 200
+                assert appsec_targets == [expected], (target, appsec_targets)
+            assert len(appsec_connections) == 1, "sequential AppSec allows lost keepalive"
+            print("PASS: AppSec receives the original path and query in origin form", flush=True)
+
+            assert b"crowdsec_http_remediation_lookups_total" in request("/metrics")[1]
+            assert request("/metrics", method="POST")[0] == 405
+            assert request("/private-metrics")[0] == 403
+            print("PASS: metrics respect nginx access controls", flush=True)
+
+            challenge = "/crowdsec-internal/challenge/"
+            assert request(challenge + "submit", method="POST", body="x=y") == (200, b"ok")
+            assert request(challenge + "allow", method="POST", body="x=y")[0] == 403
+            assert request(challenge + "unknown")[0] == 403
+            assert request(challenge + "unknown", ip="192.0.2.20")[0] == 403
+            assert request("/crowdsec-internal/%63hallenge/unknown")[0] == 403
+            print("PASS: internal challenge URLs stay off the upstream even on AppSec allow", flush=True)
+
             for method in ["POST", "PUT", "PATCH", "DELETE"]:
                 status, body = request(method=method, body="hello=world", ip="198.51.100.3",
                                        cookie=token("198.51.100.3"))
@@ -287,8 +370,15 @@ http {{
                 # Allow poller election to transfer to the new worker.
                 time.sleep(0.4)
 
-            # Reload flushes the old worker's snapshot while its replacement
-            # continues incrementing the same shared counters.
+            assert request("/reload", ip="198.51.100.1") == (403, b"first template")
+            assert request("/reload", ip="198.51.100.3") == (200, b"first template")
+            template.write_text("second template")
+            flush_metrics()
+            assert request("/reload", ip="198.51.100.1") == (403, b"second template")
+            assert request("/reload", ip="198.51.100.3") == (200, b"second template")
+            print("PASS: ban and captcha templates refresh on reload", flush=True)
+
+            # Flush the template checks before measuring the next burst.
             flush_metrics()
             with upload_lock:
                 before = sum_dropped()

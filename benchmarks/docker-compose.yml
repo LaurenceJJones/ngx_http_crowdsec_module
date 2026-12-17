@@ -1,29 +1,28 @@
-# Benchmark stack — see benchmarks/run.sh
-
+# The runner stages these bind mounts in a temporary directory for SELinux.
 services:
   mock:
     image: python:3.13-alpine
-    container_name: bench-mock
-    hostname: mock
-    command: python /mock/mock_lapi.py
+    command: python /mock_lapi.py
     volumes:
-      - ../tests/mock_lapi.py:/mock/mock_lapi.py:ro,Z
-      - ${BENCH_STATE:-./.state}:/state:Z
+      - ${BENCH_STATE}/mock_lapi.py:/mock_lapi.py:ro,z
+      - ${BENCH_STATE}/state:/state:ro,z
+
+  appsec:
+    image: ${NGINX_CROWDSEC_IMAGE:-nginx-crowdsec:bench}
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    volumes:
+      - ${BENCH_STATE}/appsec.conf:/etc/nginx/nginx.conf:ro,z
 
   nginx-rust:
-    image: nginx-crowdsec:bench
-    container_name: bench-nginx-rust-1
-    hostname: nginx-rust
+    image: ${NGINX_CROWDSEC_IMAGE:-nginx-crowdsec:bench}
     volumes:
-      - ./rust/nginx.conf:/etc/nginx/nginx.conf:ro,Z
+      - ${BENCH_STATE}/nginx.conf:/etc/nginx/nginx.conf:ro,z
+      - ${BENCH_STATE}/nginx-appsec.conf:/etc/nginx/nginx-appsec.conf:ro,z
+      - ${BENCH_STATE}/ok.txt:/bench/ok.txt:ro,z
     entrypoint: ["nginx", "-g", "daemon off;"]
-    depends_on:
-      - mock
 
   openresty:
     image: crowdsecurity/openresty:latest
-    container_name: bench-openresty-1
-    hostname: openresty
     environment:
       API_URL: http://mock:8080
       API_KEY: bench-bouncer-key
@@ -31,16 +30,12 @@ services:
       UPDATE_FREQUENCY: 5
       BOUNCING_ON_TYPE: ban
       APPSEC_URL: ${APPSEC_URL:-}
-    depends_on:
-      - mock
+      APPSEC_FAILURE_ACTION: deny
     volumes:
-      - ./openresty/default.conf:/etc/nginx/conf.d/default.conf:ro,Z
+      - ${BENCH_STATE}/default.conf:/etc/nginx/conf.d/default.conf:ro,z
+      - ${BENCH_STATE}/workers.main:/etc/nginx/conf.d/workers.main:ro,z
+      - ${BENCH_STATE}/ok.txt:/bench/ok.txt:ro,z
 
   wrk:
     image: alpine:3.20
-    container_name: bench-wrk-1
     entrypoint: ["sleep", "infinity"]
-
-networks:
-  default:
-    name: bench_bench

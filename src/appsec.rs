@@ -1,16 +1,17 @@
-use crate::config::{AppSecFailureAction, LocConfig, MainConfig};
-use crate::handler::{get_client_ip, send_raw_response, HandlerResult, StoredPhaseResult};
+use crate::config::{AppSecFailureAction, LocConfig};
+use crate::handler::{HandlerResult, StoredPhaseResult, send_raw_response};
 use crate::lapi;
 use crate::request_body::{
-    extract_request_body_limited, finalize_allow, finish_phase_body_read, get_content_length,
-    has_request_body, initiate_body_read, module_ctx_slot, request_body_buffered,
-    request_ctx_magic, BodyExtractResult, APPSEC_BODY_CTX_MAGIC,
+    APPSEC_BODY_CTX_MAGIC, BodyExtractResult, extract_request_body_limited, finalize_allow,
+    finish_phase_body_read, get_content_length, has_request_body, initiate_body_read,
+    module_ctx_slot, request_body_buffered, request_ctx_magic,
 };
 use crate::shm;
 use ngx::ffi::{ngx_http_finalize_request, ngx_http_request_t, ngx_int_t};
 use ngx::http::{HTTPStatus, Request};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::ptr;
 use std::sync::Arc;
@@ -27,7 +28,12 @@ pub struct AppSecConfig {
 }
 
 static CONFIG: Mutex<Option<Arc<AppSecConfig>>> = Mutex::new(None);
-static AGENT: LazyLock<ureq::Agent> = LazyLock::new(lapi::agent);
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::AgentBuilder::new()
+        .user_agent(lapi::BOUNCER_USER_AGENT)
+        .max_idle_connections_per_host(32) // One per default NGINX pool thread.
+        .build()
+});
 
 /// Stored in the module request context while AppSec waits for the body.
 #[repr(C)]
@@ -154,54 +160,12 @@ fn fail_closed(
     }
 }
 
-fn appsec_context(
-    request: &mut Request,
-    loc: &LocConfig,
-    main_conf: &MainConfig,
-) -> Result<(Arc<AppSecConfig>, IpAddr, AppSecFailureAction, bool), HandlerResult> {
-    let uri = request.unparsed_uri().to_str().unwrap_or("/");
-    let internal_challenge = uri.starts_with("/crowdsec-internal/challenge/");
-    if loc.appsec_enabled != Some(true) {
-        return Err(if internal_challenge {
-            HandlerResult::Forbidden
-        } else {
-            HandlerResult::Declined
-        });
-    }
-    if internal_challenge && loc.bot_challenge_enabled != Some(true) {
-        return Err(HandlerResult::Forbidden);
-    }
-
-    let failure_action = if internal_challenge {
-        AppSecFailureAction::Deny
-    } else {
-        loc.appsec_failure_action.unwrap_or_default()
-    };
-
-    let Some(ip) = get_client_ip(request, main_conf) else {
-        return Err(if internal_challenge {
-            HandlerResult::Forbidden
-        } else {
-            fail_closed(request, loc, None, failure_action)
-        });
-    };
-
-    let Some(config) = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-        return Err(if internal_challenge {
-            HandlerResult::Forbidden
-        } else {
-            fail_closed(request, loc, Some(&ip), failure_action)
-        });
-    };
-
-    Ok((config, ip, failure_action, internal_challenge))
-}
-
 /// AppSec in PRECONTENT: headers/URI, plus body when the client sent one.
 pub fn inspect(
     request: &mut Request,
     loc: &LocConfig,
-    main_conf: &MainConfig,
+    ip: &IpAddr,
+    internal_challenge: bool,
     shm_ban: bool,
 ) -> HandlerResult {
     let r: *mut ngx_http_request_t = request.as_mut() as *mut _;
@@ -209,19 +173,25 @@ pub fn inspect(
         return result;
     }
 
-    let (config, ip, failure_action, internal_challenge) =
-        match appsec_context(request, loc, main_conf) {
-            Ok(ctx) => ctx,
-            Err(result) => return result,
+    let failure_action = if internal_challenge {
+        AppSecFailureAction::Deny
+    } else {
+        loc.appsec_failure_action.unwrap_or_default()
+    };
+    let Some(config) = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return if internal_challenge {
+            HandlerResult::Forbidden
+        } else {
+            fail_closed(request, loc, Some(ip), failure_action)
         };
+    };
 
-    let is_subrequest = unsafe { !(*r).main.is_null() && (*r).main != r };
-    if !is_subrequest && unsafe { has_request_body(r) } {
+    if unsafe { has_request_body(r) } {
         return inspect_request_body(
             request,
             loc,
             r,
-            &ip,
+            ip,
             &config,
             failure_action,
             internal_challenge,
@@ -232,7 +202,7 @@ pub fn inspect(
     inspect_with_body(
         request,
         loc,
-        &ip,
+        ip,
         &config,
         failure_action,
         internal_challenge,
@@ -525,6 +495,9 @@ fn inspect_with_body(
                         let envelope = if status == 403 {
                             response.into_json().ok()
                         } else {
+                            // Drain small allow responses so ureq can reuse the connection.
+                            let mut body = response.into_reader().take(8192);
+                            io::copy(&mut body, &mut io::sink()).map_err(|_| ())?;
                             None
                         };
                         Ok(AppSecResponse { status, envelope })
@@ -582,6 +555,8 @@ fn prepare_appsec_request(
     has_body: bool,
 ) -> ureq::Request {
     let uri = request.unparsed_uri().to_str().unwrap_or("/");
+    // NGINX strips the authority but leaves "?query" for an absolute URL with no path.
+    let root_query = uri.starts_with('?').then(|| format!("/{uri}"));
     let user_agent = request
         .user_agent()
         .and_then(|v| v.to_str().ok())
@@ -618,7 +593,10 @@ fn prepare_appsec_request(
     // X-Crowdsec-* names are also skipped in the copy (defense in depth).
     call.set("User-Agent", lapi::BOUNCER_USER_AGENT)
         .set("X-Crowdsec-Appsec-Ip", &ip.to_string())
-        .set("X-Crowdsec-Appsec-Uri", uri)
+        .set(
+            "X-Crowdsec-Appsec-Uri",
+            root_query.as_deref().unwrap_or(uri),
+        )
         .set("X-Crowdsec-Appsec-Host", host)
         .set("X-Crowdsec-Appsec-Verb", request.method().as_str())
         .set("X-Crowdsec-Appsec-Api-Key", &config.api_key)
@@ -658,7 +636,11 @@ fn apply_appsec_response(
     shm_ban: bool,
 ) -> HandlerResult {
     if response.status == 200 {
-        return HandlerResult::Declined;
+        return if internal_challenge {
+            HandlerResult::Forbidden
+        } else {
+            HandlerResult::Declined
+        };
     }
 
     if response.status != 403 {
@@ -671,7 +653,7 @@ fn apply_appsec_response(
     };
 
     let (result, skip_appsec_dropped) = match envelope.action.as_str() {
-        "allow" => (HandlerResult::Declined, true),
+        "allow" if !internal_challenge => (HandlerResult::Declined, true),
         // A WAF match cannot be bypassed by solving a stream captcha.
         "ban" | "captcha" => (apply_shm_or_appsec_ban(request, loc, ip), true),
         "challenge" if shm_ban => (apply_shm_or_appsec_ban(request, loc, ip), true),
@@ -708,7 +690,6 @@ fn apply_appsec_response(
                 false,
             )
         }
-        _ if internal_challenge => (HandlerResult::Forbidden, false),
         _ => (HandlerResult::Forbidden, false),
     };
 

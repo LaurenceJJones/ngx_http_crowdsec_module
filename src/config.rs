@@ -3,15 +3,16 @@ use crate::conf::{ConfValueError, NgxConfExt};
 use crate::realip::TrustedCidr;
 use crate::shm::{DecisionType, DecisionsSharedZone};
 use crate::template::Template;
-use ngx::core::{NgxStr, NGX_CONF_ERROR, NGX_CONF_OK};
+use ngx::core::{NGX_CONF_ERROR, NGX_CONF_OK, NgxStr};
 use ngx::ffi::{
-    ngx_command_t, ngx_conf_t, ngx_str_t, ngx_uint_t, NGX_CONF_1MORE, NGX_CONF_TAKE1,
-    NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_SRV_CONF,
+    NGX_CONF_1MORE, NGX_CONF_TAKE1, NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF,
+    NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_SRV_CONF, ngx_command_t, ngx_conf_t, ngx_str_t, ngx_uint_t,
 };
+use ngx::http::HttpModuleMainConf;
 use ngx::ngx_string;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::os::raw::{c_char, c_void};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
 /// Default shared memory size (1MB)
 pub const DEFAULT_SHM_SIZE: usize = 1024 * 1024;
@@ -50,6 +51,8 @@ fn set_flag_on_off(cf: *mut ngx_conf_t, slot: &mut Option<bool>, dir: &'static s
 /// Main configuration (http block level) for CrowdSec module
 #[derive(Debug, Default)]
 pub struct MainConfig {
+    // Share templates within one configuration, then reread files on reload.
+    templates: HashMap<String, Arc<Template>>,
     /// LAPI URL (e.g., http://127.0.0.1:8080)
     pub lapi_url: Option<String>,
     /// Bouncer API key
@@ -960,14 +963,32 @@ fn parse_size(s: &str) -> Option<usize> {
     num_str.parse::<usize>().ok().map(|n| n * multiplier)
 }
 
-/// Template cache to avoid re-parsing the same file multiple times
-/// Stores Arc<Template> so all locations using the same template file share one instance
-/// This is safe because configuration parsing happens in a single thread
-static TEMPLATE_CACHE: LazyLock<Mutex<HashMap<String, Arc<Template>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn lock_template_cache() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Template>>> {
-    TEMPLATE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+fn set_template(cf: *mut ngx_conf_t, slot: &mut Option<Arc<Template>>, kind: &str) -> *mut c_char {
+    let Some(path) = (unsafe { directive_value(cf) }) else {
+        return NGX_CONF_ERROR;
+    };
+    let Some(main) = crate::Module::main_conf_mut(unsafe { &*cf }) else {
+        return NGX_CONF_ERROR;
+    };
+    let template = match main.templates.entry(path.to_owned()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => match Template::from_file(path) {
+            Ok(template) => entry.insert(Arc::new(template)),
+            Err(e) => {
+                ngx::ngx_conf_log_error!(
+                    ngx::ffi::NGX_LOG_ERR,
+                    cf,
+                    "crowdsec: failed to load {} template from {}: {}",
+                    kind,
+                    path,
+                    e
+                );
+                return NGX_CONF_ERROR;
+            }
+        },
+    };
+    *slot = Some(Arc::clone(template));
+    NGX_CONF_OK
 }
 
 /// Directive handler for `crowdsec_ban_template <path>;`
@@ -981,54 +1002,7 @@ pub extern "C" fn ngx_http_crowdsec_set_ban_template(
     conf: *mut c_void,
 ) -> *mut c_char {
     let conf = unsafe { &mut *(conf as *mut LocConfig) };
-
-    unsafe {
-        let args = (*(*cf).args).elts as *mut ngx_str_t;
-        let value = *args.add(1);
-
-        let path_str = match NgxStr::from_ngx_str(value).to_str() {
-            Ok(s) => s,
-            Err(_) => {
-                return NGX_CONF_ERROR;
-            }
-        };
-
-        // Check cache first to avoid re-parsing the same file
-        let mut cache = lock_template_cache();
-
-        let template = match cache.get(path_str) {
-            Some(cached_template) => {
-                // Use cached Arc (clone just increments ref count)
-                Arc::clone(cached_template)
-            }
-            None => {
-                // Load and parse the template file
-                match Template::from_file(path_str) {
-                    Ok(template) => {
-                        // Wrap in Arc and cache for future use
-                        let arc_template = Arc::new(template);
-                        cache.insert(path_str.to_string(), Arc::clone(&arc_template));
-                        arc_template
-                    }
-                    Err(e) => {
-                        // Log error - in production would use ngx::log
-                        ngx::ngx_conf_log_error!(
-                            ngx::ffi::NGX_LOG_ERR,
-                            cf,
-                            "crowdsec: failed to load ban template from {}: {}",
-                            path_str,
-                            e
-                        );
-                        return NGX_CONF_ERROR;
-                    }
-                }
-            }
-        };
-
-        conf.ban_template = Some(template);
-    }
-
-    NGX_CONF_OK
+    set_template(cf, &mut conf.ban_template, "ban")
 }
 
 /// `crowdsec_ban_redirect_url` must use `http://` or `https://` and fit in a single line.
@@ -1609,44 +1583,7 @@ pub extern "C" fn ngx_http_crowdsec_set_captcha_template(
     conf: *mut c_void,
 ) -> *mut c_char {
     let conf = unsafe { &mut *(conf as *mut LocConfig) };
-
-    unsafe {
-        let args = (*(*cf).args).elts as *mut ngx_str_t;
-        let value = *args.add(1);
-
-        let path_str = match NgxStr::from_ngx_str(value).to_str() {
-            Ok(s) => s,
-            Err(_) => return NGX_CONF_ERROR,
-        };
-
-        // Check cache first (reuse same cache as ban templates)
-        let mut cache = lock_template_cache();
-
-        let template = match cache.get(path_str) {
-            Some(cached_template) => Arc::clone(cached_template),
-            None => match Template::from_file(path_str) {
-                Ok(template) => {
-                    let arc_template = Arc::new(template);
-                    cache.insert(path_str.to_string(), Arc::clone(&arc_template));
-                    arc_template
-                }
-                Err(e) => {
-                    ngx::ngx_conf_log_error!(
-                        ngx::ffi::NGX_LOG_ERR,
-                        cf,
-                        "crowdsec: failed to load captcha template from {}: {}",
-                        path_str,
-                        e
-                    );
-                    return NGX_CONF_ERROR;
-                }
-            },
-        };
-
-        conf.captcha_template = Some(template);
-    }
-
-    NGX_CONF_OK
+    set_template(cf, &mut conf.captcha_template, "captcha")
 }
 
 unsafe fn directive_value<'a>(cf: *mut ngx_conf_t) -> Option<&'a str> {

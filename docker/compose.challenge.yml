@@ -3,7 +3,7 @@ name: cschallenge
 
 services:
   crowdsec:
-    image: crowdsecurity/crowdsec:v1.8.1
+    image: crowdsecurity/crowdsec:v1.8.3
     container_name: cs-challenge-crowdsec
     environment:
       COLLECTIONS: "crowdsecurity/appsec-bot-challenge"

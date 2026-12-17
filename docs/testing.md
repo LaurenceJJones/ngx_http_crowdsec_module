@@ -7,14 +7,15 @@ Two layers: **CI** (fast, every push) and **hub AppSec** (full rule catalog, loc
 ```bash
 git submodule update --init --recursive   # bats-core, bats-support, bats-assert
 docker build -f docker/Dockerfile -t nginx-crowdsec:test .
+./scripts/test-appsec-proxy-post.sh nginx-crowdsec:test
 ./scripts/test-bats-ci.sh
 ```
 
-Same command as [.github/workflows/ci.yml](../.github/workflows/ci.yml). Expect **24 BATS tests** (~5–8 min).
+As in [CI](../.github/workflows/ci.yml), the POST test uses the default configuration without captcha credentials. It checks that AppSec blocks a matching request body and allows form and multipart submissions through to the upstream. The real CrowdSec suite then runs **25 BATS tests** (~5–8 min).
 
 | Tier | Script | Stack | Tests |
 |------|--------|-------|-------|
-| Integration | `scripts/test-bats-integration.sh` | CrowdSec v1.8.1 + AppSec | 22 |
+| Integration | `scripts/test-bats-integration.sh` | CrowdSec v1.8.3 + AppSec | 23 |
 | Challenge | `scripts/test-bats-challenge.sh` | Bot-challenge collection | 2 |
 
 Run one tier: `./scripts/test-bats-integration.sh` or `./scripts/test-bats-challenge.sh`.
@@ -25,7 +26,7 @@ Run one tier: `./scripts/test-bats-integration.sh` or `./scripts/test-bats-chall
 |------|:-----------:|:---------:|
 | Stream ban / unban / CIDR / reload | ✓ | — |
 | Fallback remediation | ✓ | — |
-| AppSec ban / allow / POST body | ✓ | — |
+| AppSec ban / allow / POST body / absolute URLs | ✓ | — |
 | Stream + AppSec captcha | ✓ | — |
 | Ban templates (JSON / HTML) | ✓ | — |
 | Static asset bans (empty 403) | ✓ | — |
@@ -47,13 +48,21 @@ cargo test -p crowdsec-unit-tests --locked
 
 This workspace member imports the production source files directly and shares the root lockfile. It executes JWT, template, provider, protocol, captcha-redirect, and independent decision-expiry tests.
 
-The Docker builder also runs `python3 tests/regression.py` against a real, single-worker nginx and local mock services. It checks valid captcha-session writes, AppSec captcha bans, slow verification, client disconnects, IP/CIDR expiry, metrics during uploads, and reloads. These regressions use no host bind mounts.
+The Docker builder runs the entire module test suite with `./scripts/test-module.sh`. The script links the Rust test binary to the object files from the same NGINX build as the runtime image. It renames NGINX's entry point so Rust can run the test harness. Tests that need a running worker use the real server checks below.
+
+To rerun the full Rust suite or filter by test name, use the builder image.
+
+```bash
+docker build --target rust-builder -f docker/Dockerfile -t nginx-crowdsec:builder .
+docker run --rm nginx-crowdsec:builder ./scripts/test-module.sh
+```
+
+The builder also runs `python3 tests/regression.py` against a real, single-worker nginx and local mock services. It checks valid captcha-session writes, AppSec captcha bans, slow verification, client disconnects, IP/CIDR expiry and overlapping decisions, startup recovery, metrics access controls and uploads, challenge containment, request targets, and template reloads. These regressions use no host bind mounts.
 
 CI also compiles the Ubuntu 24.04 apt (`nginx` 1.24) module image in a parallel job.
 
 ### Other checks (CI)
 
-- `cargo check --tests` for nginx-dependent test targets in the Docker builder stage
 - `cargo audit` on dependencies
 
 ---
@@ -74,7 +83,7 @@ docker build -f docker/Dockerfile -t nginx-crowdsec:test .
 Single test: `./scripts/hubtest-run.sh CVE-2017-9841`  
 Smoke + hub rule coverage: `./scripts/hubtest-smoke.sh`
 
-Uses Docker runner `crowdsec-hubtest-runner:v1.8.1` (built on first run) when host `cscli`/`nuclei` are missing.
+Uses Docker runner `crowdsec-hubtest-runner:v1.8.3` (built on first run) when host `cscli`/`nuclei` are missing.
 
 ### Module pass rate (last run)
 
@@ -121,6 +130,6 @@ Target config: `docker/nginx.hubtest.conf`, `docker/compose.hubtest.yml`.
 
 | Layer | Scope | Where | Status |
 |-------|--------|-------|--------|
-| CI BATS | Feature smoke + real CrowdSec paths | GitHub Actions | 24/24 pass |
+| CI BATS | Feature smoke + real CrowdSec paths | GitHub Actions | 25 tests |
 | Hub catalog | Rules with nuclei tests defined | Local | 95% (210/222 rules) |
 | Hub execution | AppSec blocks all positive probes | Local | **100% (211/211)** |

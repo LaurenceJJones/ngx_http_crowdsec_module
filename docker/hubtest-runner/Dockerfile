@@ -1,5 +1,5 @@
 # Runner for cscli hubtest against host-network NGINX target (:7822).
-FROM crowdsecurity/crowdsec:v1.8.1
+FROM crowdsecurity/crowdsec:v1.8.3
 
 ARG NUCLEI_VERSION=3.3.9
 RUN apk add --no-cache ca-certificates curl unzip \

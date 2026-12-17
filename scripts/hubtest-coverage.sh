@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HUB_DIR="${HUB_DIR:-${ROOT}/.hub}"
 CSCLI="${CSCLI:-cscli}"
 CSCLI_CONFIG="${CSCLI_CONFIG:-${ROOT}/docker/hubtest-cscli/coverage-config.yaml}"
-CROWDSEC_IMAGE="${CROWDSEC_IMAGE:-crowdsecurity/crowdsec:v1.8.1}"
+CROWDSEC_IMAGE="${CROWDSEC_IMAGE:-crowdsecurity/crowdsec:v1.8.3}"
 
 usage() {
   cat <<EOF

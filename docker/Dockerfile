@@ -78,12 +78,11 @@ COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
 COPY tests/unit ./tests/unit
 COPY tests/regression.py ./tests/regression.py
+COPY scripts/test-module.sh ./scripts/test-module.sh
 COPY templates ./templates
 
-# Compile test targets and build against the same NGINX source as the runtime binary.
-# NGINX module unit-test binaries cannot link without the host NGINX executable.
 RUN cargo test --manifest-path tests/unit/Cargo.toml --locked \
-    && cargo check --tests --locked && cargo build --release --locked \
+    && ./scripts/test-module.sh && cargo build --release --locked \
     && python3 tests/regression.py
 
 # =============================================================================
@@ -111,6 +110,7 @@ COPY --from=rust-builder /build/target/release/libngx_http_crowdsec_module.so /e
 
 # Copy configuration template and entrypoint
 COPY docker/nginx.conf /etc/nginx/nginx.conf.template
+COPY docker/captcha.conf.template /etc/nginx/
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 

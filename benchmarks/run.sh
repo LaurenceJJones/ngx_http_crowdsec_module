@@ -1,231 +1,162 @@
 #!/usr/bin/env bash
-# Compare ngx_http_crowdsec_module (Rust) vs crowdsecurity/openresty (Lua bouncer).
+# Compare the Rust module with the OpenResty Lua bouncer on the same static file.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BENCH="$ROOT/benchmarks"
-COMPOSE=(docker compose -f "$BENCH/docker-compose.yml" -p bench)
+COMPOSE=(docker compose -f "$BENCH/docker-compose.yml" -p "csbench$$")
 WRK_THREADS="${WRK_THREADS:-2}"
 WRK_CONNECTIONS="${WRK_CONNECTIONS:-64}"
 WRK_DURATION="${WRK_DURATION:-10s}"
-SYNC_WAIT="${SYNC_WAIT:-8}"
-STATE_DIR="$BENCH/.state"
-RESULTS="$BENCH/results.md"
-JSON="$BENCH/results.json"
+BENCH_STATE="$(mktemp -d)"
+export BENCH_STATE
 
-log() { printf '[bench] %s\n' "$*" >&2; }
+cleanup() {
+  if (( $? )); then
+    "${COMPOSE[@]}" logs --tail 15 >&2 || true
+  fi
+  "${COMPOSE[@]}" down
+  rm -rf "$BENCH_STATE"
+}
+trap cleanup EXIT
+
+if [[ -z "${NGINX_CROWDSEC_IMAGE:-}" ]]; then
+  docker build -f "$ROOT/docker/Dockerfile" -t nginx-crowdsec:bench "$ROOT"
+fi
+
+mkdir "$BENCH_STATE/state"
+cp "$ROOT/tests/mock_lapi.py" "$BENCH/rust/nginx.conf" "$BENCH/appsec.conf" \
+  "$BENCH/openresty/default.conf" "$BENCH_STATE"
+echo 'worker_processes 2;' >"$BENCH_STATE/workers.main"
+echo ok >"$BENCH_STATE/ok.txt"
+echo '{"new":[],"deleted":[]}' >"$BENCH_STATE/state/decisions.json"
+"${COMPOSE[@]}" up -d mock appsec wrk
+"${COMPOSE[@]}" exec -T wrk apk add --no-cache wrk curl
+client_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$("${COMPOSE[@]}" ps -q wrk)")"
+[[ -n "$client_ip" ]]
 
 write_state() {
-  local decisions="$1"
-  mkdir -p "$STATE_DIR"
-  python3 "$BENCH/generate_decisions.py" "$decisions" >"$STATE_DIR/decisions.json"
-  printf '%s' "${2:-{\"_status\":200,\"action\":\"allow\"}}" >"$STATE_DIR/appsec.json"
+  python3 "$BENCH/generate_decisions.py" "$client_ip" "$@" >"$BENCH_STATE/state/next"
+  mv "$BENCH_STATE/state/next" "$BENCH_STATE/state/decisions.json"
 }
 
-stop_stack() {
-  "${COMPOSE[@]}" down --remove-orphans >/dev/null 2>&1 || true
-}
-
-wait_http() {
-  local url="$1"
-  for _ in $(seq 1 40); do
-    if docker run --rm --network bench_bench curlimages/curl:8.16.0 -sf -o /dev/null "$url"; then
-      return 0
+check_both() {
+  local expected="$1" path="$2" url status
+  for url in http://nginx-rust:8080 http://openresty; do
+    for _ in {1..30}; do
+      status="$("${COMPOSE[@]}" exec -T wrk curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$url/$path" || true)"
+      [[ "$status" == "$expected" ]] && break
+      sleep 1
+    done
+    if [[ "$status" != "$expected" ]]; then
+      echo "Expected HTTP $expected at $url/$path, got $status" >&2
+      exit 1
     fi
-    sleep 1
   done
-  return 1
 }
 
-sample_stats() {
-  docker stats "$1" --no-stream --format '{{.MemUsage}} | {{.CPUPerc}}' 2>/dev/null | head -1
+appsec_count() {
+  "${COMPOSE[@]}" exec -T wrk curl -fsS http://appsec:7422/status | awk 'NR==3 {print $3}'
 }
 
 run_wrk() {
-  local scenario="$1"
-  local bouncer="$2"
-  local url="$3"
-  local container="$4"
-  log "wrk $scenario ($bouncer)"
-  local idle loaded out
-  idle="$(sample_stats "$container")"
-  out="$(docker exec bench-wrk-1 wrk -t"$WRK_THREADS" -c"$WRK_CONNECTIONS" -d"$WRK_DURATION" --latency "$url" 2>&1)" || out="ERROR: wrk failed"
-  loaded="$(sample_stats "$container")"
-  python3 - "$scenario" "$bouncer" "$idle" "$loaded" "$out" <<'PY'
-import json, re, sys
+  local scenario="$1" service="$2" url="$3" container before start_pid sample calls
+  echo "Running $scenario ($service)" >&2
+  container="$("${COMPOSE[@]}" ps -q "$service")"
+  before="$(appsec_count)"
+  "${COMPOSE[@]}" exec -T wrk wrk -t"$WRK_THREADS" -c"$WRK_CONNECTIONS" -d"$WRK_DURATION" --latency "$url/ok.txt" >"$BENCH_STATE/wrk.log" &
+  start_pid=$!
+  sleep 1
+  sample="$(docker stats "$container" --no-stream --format '{{.MemUsage}}, {{.CPUPerc}}')"
+  if ! kill -0 "$start_pid" 2>/dev/null; then
+    echo "wrk finished before the resource sample. Increase WRK_DURATION." >&2
+    exit 1
+  fi
+  wait "$start_pid"
+  # The second stub_status request counts itself.
+  calls=$(( $(appsec_count) - before - 1 ))
+  python3 - "$scenario" "$service" "$sample" "$calls" "$BENCH_STATE/wrk.log" >>"$BENCH_STATE/rows" <<'PY'
+import json, pathlib, re, sys
 
-scenario, bouncer, idle, loaded, out = sys.argv[1:6]
+scenario, service, sample, calls, path = sys.argv[1:]
+out = pathlib.Path(path).read_text()
+print(out, file=sys.stderr)
+if "Socket errors" in out or "Non-2xx" in out:
+    sys.exit("wrk reported errors")
+requests = int(re.search(r"(\d+) requests in", out)[1])
+if requests == 0 or (int(calls) < requests if scenario == "appsec-get-allow" else int(calls) != 0):
+    sys.exit(f"Unexpected AppSec count: {calls} for {requests} requests")
 
-def to_ms(val, unit):
-    v = float(val)
-    if unit == "s":
-        return v * 1000
-    if unit == "ms":
-        return v
-    return v / 1000
+def latency_ms(label):
+    match = re.search(label + r"\s+([\d.]+)(ms|us|s)", out)
+    return float(match[1]) * {"s": 1000, "ms": 1, "us": 0.001}[match[2]]
 
-row = {
-    "scenario": scenario,
-    "bouncer": bouncer,
-    "rps": None,
-    "latency_avg_ms": None,
-    "p99_ms": None,
-    "mem_cpu_idle": idle.strip(),
-    "mem_cpu_loaded": loaded.strip(),
-}
-m = re.search(r"Requests/sec:\s+([\d.]+)", out)
-if m:
-    row["rps"] = float(m.group(1))
-m = re.search(r"Latency\s+([\d.]+)(ms|us|s)", out)
-if m:
-    row["latency_avg_ms"] = to_ms(m.group(1), m.group(2))
-m = re.search(r"99%\s+([\d.]+)(ms|us|s)", out)
-if m:
-    row["p99_ms"] = to_ms(m.group(1), m.group(2))
-print(json.dumps(row))
+print(json.dumps(dict(
+    scenario=scenario, bouncer=service, requests=requests, appsec_calls=int(calls),
+    rps=float(re.search(r"Requests/sec:\s+([\d.]+)", out)[1]),
+    latency_avg_ms=latency_ms("Latency"), p99_ms=latency_ms("99%"), mem_cpu_loaded=sample,
+)))
 PY
 }
 
 run_scenario() {
-  local name="$1"
-  local rust_conf="$2"
-  local decisions="$3"
-  local appsec="${4:-off}"
-  log "=== Scenario: $name (decisions=$decisions, appsec=$appsec) ==="
-  write_state "$decisions"
-  if [[ "$rust_conf" != "nginx.conf" ]]; then
-    cp "$BENCH/rust/$rust_conf" "$BENCH/rust/nginx.conf"
-  fi
-
-  export BENCH_STATE="$STATE_DIR"
-  if [[ "$appsec" == "on" ]]; then
-    APPSEC_URL=http://mock:7422 "${COMPOSE[@]}" up -d --force-recreate mock nginx-rust openresty wrk >/dev/null
-    docker exec bench-openresty-1 sh -c \
-      'if [ -f /etc/crowdsec/bouncers/crowdsec-openresty-bouncer.conf ]; then
-         sed -i "s|^APPSEC_URL=.*|APPSEC_URL=http://mock:7422|" /etc/crowdsec/bouncers/crowdsec-openresty-bouncer.conf
-       fi; nginx -s reload 2>/dev/null || true' || true
+  local name="$1" decisions="$2"
+  export APPSEC_URL=""
+  if [[ "$name" == appsec-get-allow ]]; then
+    export APPSEC_URL=http://appsec:7422/
+    cp "$BENCH/rust/nginx-appsec.conf" "$BENCH_STATE/nginx-appsec.conf"
   else
-    APPSEC_URL= "${COMPOSE[@]}" up -d --force-recreate mock nginx-rust openresty wrk >/dev/null
+    : >"$BENCH_STATE/nginx-appsec.conf"
   fi
-
-  docker exec bench-wrk-1 sh -c 'command -v wrk >/dev/null || apk add --no-cache wrk >/dev/null'
-
-  sleep "$SYNC_WAIT"
-  wait_http "http://nginx-rust:8080/" || log "warn: rust bouncer slow to start"
-  wait_http "http://openresty/" || log "warn: openresty slow to start"
-
-  run_wrk "$name" "Rust module" "http://nginx-rust:8080/" "bench-nginx-rust-1"
-  run_wrk "$name" "OpenResty Lua" "http://openresty/" "bench-openresty-1"
+  write_state
+  "${COMPOSE[@]}" up -d --force-recreate nginx-rust openresty
+  check_both 403 ok.txt
+  write_state "$decisions"
+  check_both 200 ok.txt
+  echo '{"new":[],"deleted":[]}' >"$BENCH_STATE/state/next"
+  mv "$BENCH_STATE/state/next" "$BENCH_STATE/state/decisions.json"
+  if [[ -n "$APPSEC_URL" ]]; then
+    check_both 403 probe
+  fi
+  run_wrk "$name" nginx-rust http://nginx-rust:8080
+  run_wrk "$name" openresty http://openresty
 }
 
-chmod +x "$BENCH/generate_decisions.py" 2>/dev/null || true
+run_scenario stream-empty 0
+run_scenario stream-5k-miss 5000
+run_scenario appsec-get-allow 0
 
-log "Building nginx-crowdsec:bench"
-docker build -f "$ROOT/docker/Dockerfile" -t nginx-crowdsec:bench "$ROOT" >/dev/null
+host="$(uname -sr) $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
+lua_image="$(docker image inspect crowdsecurity/openresty:latest --format '{{index .RepoDigests 0}}')"
+python3 - "$BENCH" "$host" "$lua_image" "$WRK_THREADS" "$WRK_CONNECTIONS" "$WRK_DURATION" "$BENCH_STATE/rows" <<'PY'
+import datetime, json, pathlib, sys
 
-stop_stack
-mkdir -p "$STATE_DIR"
-RESULT_FILE="$(mktemp)"
-RUN_DATE="$(date -u +"%Y-%m-%d %H:%M UTC")"
-HOSTINFO="$(uname -sr 2>/dev/null; grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs)"
-
-{
-  run_scenario "stream-empty" "nginx.conf" 0 off
-  run_scenario "stream-5k-miss" "nginx.conf" 5000 off
-  run_scenario "appsec-get-allow" "nginx-appsec.conf" 0 on
-} >"$RESULT_FILE"
-python3 - "$RUN_DATE" "$HOSTINFO" "$WRK_THREADS" "$WRK_CONNECTIONS" "$WRK_DURATION" "$RESULT_FILE" <<'PY' >"$JSON"
-import json, sys
-rows = [json.loads(line) for line in open(sys.argv[6]) if line.strip()]
-payload = {
-    "date_utc": sys.argv[1],
-    "host": sys.argv[2],
-    "wrk_threads": int(sys.argv[3]),
-    "wrk_connections": int(sys.argv[4]),
-    "wrk_duration": sys.argv[5],
-    "rows": rows,
-}
-json.dump(payload, sys.stdout, indent=2)
-PY
-
-python3 - "$JSON" "$RESULTS" "$RUN_DATE" "$HOSTINFO" <<'PY'
-import json, pathlib, sys
-
-data = json.load(open(sys.argv[1]))
-out = pathlib.Path(sys.argv[2])
-run_date, host = sys.argv[3], sys.argv[4]
-threads, conns, duration = data["wrk_threads"], data["wrk_connections"], data["wrk_duration"]
-
-def fmt(v, spec):
-    return format(v, spec) if v is not None else "n/a"
-
+bench, host, lua_image, threads, conns, duration, rows = sys.argv[1:]
+bench = pathlib.Path(bench)
+date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+data = dict(date_utc=date, host=host, openresty=lua_image, wrk_threads=int(threads),
+            wrk_connections=int(conns), wrk_duration=duration, rows=[json.loads(line) for line in open(rows)])
+(bench / "results.json").write_text(json.dumps(data, indent=2) + "\n")
 lines = [
-    "# Benchmark: Rust module vs OpenResty Lua bouncer",
+    "# Benchmark of the Rust module and OpenResty Lua bouncer",
     "",
-    f"**Run:** {run_date}  ",
-    f"**Host:** {host}  ",
-    f"**Load:** `wrk -t{threads} -c{conns} -d{duration} --latency`",
+    f"Run on {date} with {host}",
     "",
-    "## Methodology",
+    f"Both servers use two workers and serve the same static file. The load generator runs `wrk -t{threads} -c{conns} -d{duration} --latency`.",
+    f"The Lua image was `{lua_image}`.",
     "",
-    "| | Rust module | OpenResty Lua |",
-    "|---|-------------|---------------|",
-    "| Image | `nginx-crowdsec:bench` (this repo) | `crowdsecurity/openresty:latest` |",
-    "| Mode | Stream (`crowdsec_poll_interval 5`) | Stream (`UPDATE_FREQUENCY=5`) |",
-    "| Workers | 2 | 2 (OpenResty default) |",
-    "| Upstream | Static `200 ok` | Static `200 ok` |",
-    "| LAPI | Shared mock (`tests/mock_lapi.py`) | Same |",
+    "Before each scenario both servers must block and then allow the load generator via the mock decision stream. "
+    "The stream runs use zero and 5,000 unrelated bans. The AppSec run uses a local NGINX mock that must block a probe, then allow the measured requests.",
     "",
-    "**Scenarios**",
+    "Memory and CPU are a single Docker sample taken during load. AppSec counts include in-flight requests at shutdown. "
+    "These figures describe the entire local setup, including the HTTP mock in the AppSec run.",
     "",
-    "1. **stream-empty** — no decisions; pure bouncer overhead on allow path.",
-    "2. **stream-5k-miss** — 5,000 ban entries synced; client IP not banned (cache lookup miss).",
-    "3. **appsec-get-allow** — mock AppSec returns allow on every GET.",
-    "",
-    "## Results",
-    "",
-    "| Scenario | Bouncer | RPS | Avg latency | p99 | Mem \\| CPU (under load) |",
-    "|----------|---------|----:|--------------:|----:|------------------------|",
+    "| Scenario | Server | Requests/s | Mean ms | p99 ms | Requests | AppSec calls | Memory, CPU |",
+    "|---|---|---:|---:|---:|---:|---:|---|",
 ]
 for row in data["rows"]:
-    lines.append(
-        "| {scenario} | {bouncer} | {rps} | {avg} | {p99} | {mem} |".format(
-            scenario=row["scenario"],
-            bouncer=row["bouncer"],
-            rps=fmt(row.get("rps"), ".0f"),
-            avg=fmt(row.get("latency_avg_ms"), ".2f") + (" ms" if row.get("latency_avg_ms") else ""),
-            p99=fmt(row.get("p99_ms"), ".2f") + (" ms" if row.get("p99_ms") else ""),
-            mem=row.get("mem_cpu_loaded", "n/a"),
-        )
-    )
-
-# Summary ratios for README snippet
-by_scenario = {}
-for row in data["rows"]:
-    by_scenario.setdefault(row["scenario"], {})[row["bouncer"]] = row
-summary = []
-for scen, vals in by_scenario.items():
-    rust, lua = vals.get("Rust module"), vals.get("OpenResty Lua")
-    if rust and lua and rust.get("rps") and lua.get("rps"):
-        ratio = rust["rps"] / lua["rps"]
-        summary.append(f"- **{scen}:** Rust {rust['rps']:.0f} req/s vs Lua {lua['rps']:.0f} req/s ({ratio:.2f}×)")
-
-lines += ["", "## Summary", ""] + summary + [
-    "",
-    "## Reproduce",
-    "",
-    "```bash",
-    "chmod +x benchmarks/run.sh",
-    "./benchmarks/run.sh",
-    "```",
-    "",
-    "Optional: `WRK_THREADS=4 WRK_CONNECTIONS=128 WRK_DURATION=30s ./benchmarks/run.sh`",
-    "",
-]
-out.write_text("\n".join(lines) + "\n")
-print(out)
+    lines.append("| {scenario} | {bouncer} | {rps:.0f} | {latency_avg_ms:.3f} | {p99_ms:.3f} | {requests} | {appsec_calls} | {mem_cpu_loaded} |".format(**row))
+lines += ["", "Run `./benchmarks/run.sh` to reproduce. Override `WRK_THREADS`, `WRK_CONNECTIONS` or `WRK_DURATION` to change the load.", ""]
+(bench / "results.md").write_text("\n".join(lines))
 PY
-
-stop_stack
-log "Results: $RESULTS"
-cat "$RESULTS"
+cat "$BENCH/results.md"

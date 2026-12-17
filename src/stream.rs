@@ -6,12 +6,11 @@
 use crate::config::FallbackRemediation;
 use crate::lapi;
 use crate::log::cycle_log;
-use crate::realip::canonicalize_ip;
-use crate::shm::{self, CidrDecisionInfo, DecisionInfo, DecisionType, Origin};
-use crate::types::StreamResponse;
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::shm::{self, DecisionTable, DecisionType};
+use crate::types::{Decision, StreamResponse};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -20,6 +19,7 @@ use std::time::Duration;
 pub enum StreamError {
     Http(String),
     Json(String),
+    Cache,
 }
 
 impl std::fmt::Display for StreamError {
@@ -27,6 +27,7 @@ impl std::fmt::Display for StreamError {
         match self {
             StreamError::Http(msg) => write!(f, "HTTP error: {}", msg),
             StreamError::Json(msg) => write!(f, "JSON parse error: {}", msg),
+            StreamError::Cache => write!(f, "failed to prepare decision cache"),
         }
     }
 }
@@ -73,6 +74,7 @@ impl Default for StreamClientConfig {
 pub struct StreamClient {
     config: StreamClientConfig,
     agent: ureq::Agent,
+    table: Option<DecisionTable>,
     running: Arc<AtomicBool>,
 }
 
@@ -82,6 +84,7 @@ impl StreamClient {
         Self {
             config,
             agent: lapi::agent(),
+            table: None,
             running: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -95,125 +98,77 @@ impl StreamClient {
         )
     }
 
-    /// Poll the stream endpoint once
-    pub fn poll(&self, startup: bool) -> Result<(usize, usize), StreamError> {
+    /// Keep asking for a snapshot until one has been published successfully.
+    fn poll(&mut self) -> Result<(usize, usize), StreamError> {
+        // A lost delta may have advanced LAPI's cursor. Resync after any failed poll.
+        let previous = self.table.take();
+        let startup = previous.is_none();
         let url = self.build_url(startup);
-
         let response = lapi::with_api_key(self.agent.get(&url), &self.config.api_key)
             .timeout(Duration::from_secs(self.config.timeout_secs))
             .call()
             .map_err(|e| StreamError::Http(e.to_string()))?;
 
-        let stream_response: StreamResponse = response
+        let response: StreamResponse = response
             .into_json()
             .map_err(|e| StreamError::Json(e.to_string()))?;
 
-        let new_decisions = stream_response.new.unwrap_or_default();
-        let deleted_decisions = stream_response.deleted.unwrap_or_default();
+        let new = response.new.unwrap_or_default();
+        let deleted = response.deleted.unwrap_or_default();
+        let mut table = previous
+            .or_else(DecisionTable::from_zone)
+            .ok_or(StreamError::Cache)?;
+        let now = shm::unix_now();
 
-        let new_count = new_decisions.len();
-        let deleted_count = deleted_decisions.len();
+        // On a failed update discard the poller's working copy and retain the last published state.
+        catch_unwind(AssertUnwindSafe(|| {
+            if !startup {
+                self.apply(&mut table, &deleted, true, now);
+            }
+            self.apply(&mut table, &new, false, now);
+        }))
+        .map_err(|_| StreamError::Cache)?;
 
-        if startup {
-            shm::clear_all();
-        }
-
-        self.apply_to_shm(&new_decisions, &deleted_decisions);
-
-        Ok((new_count, deleted_count))
+        table.publish(startup).map_err(|_| StreamError::Cache)?;
+        self.table = Some(table);
+        Ok((new.len(), deleted.len()))
     }
 
-    /// Apply decisions to shared memory
-    ///
-    /// Handles all decision types by trying to parse the value as:
-    /// 1. A single IP address (e.g., "192.168.1.1" or "2001:db8::1")
-    /// 2. A CIDR range (e.g., "192.168.1.0/24" or "2001:db8::/32")
-    fn apply_to_shm(
-        &self,
-        new_decisions: &[crate::types::Decision],
-        deleted_decisions: &[crate::types::Decision],
-    ) {
-        // Remove deleted decisions
-        for decision in deleted_decisions {
+    fn apply(&self, table: &mut DecisionTable, decisions: &[Decision], deleted: bool, now: i64) {
+        for decision in decisions {
             if decision.simulated == Some(true) {
                 continue;
             }
-            if let Some(ref value) = decision.value {
-                let Some(decision_type) = self.resolve_decision_type(&decision.decision_type)
-                else {
-                    continue;
-                };
-
-                // Try to parse as single IP first
-                if let Ok(ip) = value.parse::<IpAddr>() {
-                    shm::remove_decision_type(&canonicalize_ip(ip), decision_type);
-                }
-                // Then try as CIDR range
-                else if let Some((network, family, prefix_len)) = shm::parse_cidr(value) {
-                    shm::remove_cidr_decision_type(family, prefix_len, &network, decision_type);
-                }
-                // If neither works, log and skip
-                else {
-                    crowdsec_warn!(
-                        cycle_log(),
-                        "crowdsec: cannot parse decision value '{}' (scope: {:?})",
-                        value,
-                        decision.scope
-                    );
-                }
-            }
-        }
-
-        // Add new decisions
-        for decision in new_decisions {
-            if decision.simulated == Some(true) {
+            let Some(value) = decision.value.as_deref() else {
                 continue;
-            }
-            if let Some(ref value) = decision.value {
-                let duration_secs = decision.duration.as_ref().and_then(|d| parse_duration(d));
-                let Some(decision_type) = self.resolve_decision_type(&decision.decision_type)
-                else {
-                    continue;
-                };
-                let origin = decision
-                    .origin
-                    .as_deref()
-                    .map(Origin::from_str)
-                    .unwrap_or(Origin::Unknown);
-                let scenario = decision.scenario.as_deref();
-
-                if let Ok(ip) = value.parse::<IpAddr>() {
-                    let ip = canonicalize_ip(ip);
-                    shm::add_decision(&DecisionInfo {
-                        ip: &ip,
-                        decision_type,
-                        origin,
-                        scenario,
-                        duration_secs,
-                    });
+            };
+            let Some(kind) = self.resolve_decision_type(&decision.decision_type) else {
+                continue;
+            };
+            let expires = if deleted {
+                None
+            } else {
+                match deadline(decision.duration.as_deref(), now) {
+                    Ok(deadline) => deadline,
+                    Err(()) => {
+                        crowdsec_warn!(
+                            cycle_log(),
+                            "crowdsec: ignoring invalid duration {:?} for '{}'",
+                            decision.duration,
+                            value
+                        );
+                        continue;
+                    }
                 }
-                // Then try as CIDR range (e.g., "192.168.1.0/24")
-                else if let Some((network, family, prefix_len)) = shm::parse_cidr(value) {
-                    shm::add_cidr_decision(&CidrDecisionInfo {
-                        network: &network,
-                        family,
-                        prefix_len,
-                        decision_type,
-                        origin,
-                        scenario,
-                        duration_secs,
-                    });
-                }
-                // If neither works, log and skip
-                else {
-                    crowdsec_warn!(
-                        cycle_log(),
-                        "crowdsec: cannot parse decision value '{}' (scope: {:?}, type: {})",
-                        value,
-                        decision.scope,
-                        decision.decision_type
-                    );
-                }
+            };
+            if table.update(value, decision, kind, expires, now).is_err() {
+                crowdsec_warn!(
+                    cycle_log(),
+                    "crowdsec: cannot parse decision value '{}' (scope: {:?}, type: {})",
+                    value,
+                    decision.scope,
+                    decision.decision_type
+                );
             }
         }
     }
@@ -268,11 +223,11 @@ impl StreamClient {
     }
 
     /// Poll with retry logic for initial connection
-    fn poll_with_retry(&self, startup: bool) -> Result<(usize, usize), StreamError> {
+    fn poll_with_retry(&mut self) -> Result<(usize, usize), StreamError> {
         let mut last_error = None;
 
         for attempt in 0..=self.config.max_retries {
-            match self.poll(startup) {
+            match self.poll() {
                 Ok(result) => {
                     shm::metrics_inc_lapi_poll_ok();
                     if attempt > 0 {
@@ -310,7 +265,7 @@ impl StreamClient {
     }
 
     /// Internal polling loop
-    fn run_polling_loop(self) {
+    fn run_polling_loop(mut self) {
         // Wait until this worker owns the poller role. On reload the previous
         // generation's PID stays in SHM while that process is alive; new workers
         // sleep here until it exits rather than overlapping LAPI/SHM writers.
@@ -333,7 +288,7 @@ impl StreamClient {
         );
 
         // Initial startup poll to get full decision state with retry logic
-        match self.poll_with_retry(true) {
+        match self.poll_with_retry() {
             Ok((new, deleted)) => {
                 crowdsec_notice!(
                     cycle_log(),
@@ -365,7 +320,7 @@ impl StreamClient {
                 break;
             }
 
-            match self.poll(false) {
+            match self.poll() {
                 Ok((new, deleted)) => {
                     shm::metrics_inc_lapi_poll_ok();
                     if new > 0 || deleted > 0 {
@@ -454,11 +409,19 @@ fn parse_duration(s: &str) -> Option<i64> {
         total_secs = total_secs.checked_add(number)?;
     }
 
-    if total_secs > 0 {
-        Some(total_secs)
-    } else {
-        None
+    Some(total_secs)
+}
+
+/// Only an omitted duration is unlimited. LAPI rounds subsecond remainders to zero.
+fn deadline(duration: Option<&str>, now: i64) -> Result<Option<i64>, ()> {
+    let Some(duration) = duration else {
+        return Ok(Some(0));
+    };
+    let secs = parse_duration(duration).ok_or(())?;
+    if secs == 0 {
+        return Ok(None);
     }
+    now.checked_add(secs).map(Some).ok_or(())
 }
 
 #[cfg(test)]
@@ -467,15 +430,18 @@ mod tests {
 
     #[test]
     fn resolve_unknown_decision_type() {
-        let client = StreamClient::new(StreamClientConfig {
-            fallback_remediation: FallbackRemediation::Ban,
-            ..Default::default()
-        });
-        assert_eq!(client.resolve_decision_type("mfa"), Some(DecisionType::Ban));
-        assert_eq!(client.resolve_decision_type("ban"), Some(DecisionType::Ban));
-
-        let client = StreamClient::new(StreamClientConfig::default());
-        assert_eq!(client.resolve_decision_type("mfa"), None);
+        assert_eq!(
+            FallbackRemediation::Ban.resolve_unknown_type("mfa"),
+            Some(DecisionType::Ban)
+        );
+        assert_eq!(
+            FallbackRemediation::Ban.resolve_unknown_type("ban"),
+            Some(DecisionType::Ban)
+        );
+        assert_eq!(
+            FallbackRemediation::default().resolve_unknown_type("mfa"),
+            None
+        );
     }
 
     #[test]
@@ -522,6 +488,17 @@ mod tests {
         assert!(client.is_running());
         client.stop();
         assert!(!client.is_running());
+    }
+
+    #[test]
+    fn only_omitted_durations_are_unlimited() {
+        assert_eq!(deadline(None, 100), Ok(Some(0)));
+        assert_eq!(deadline(Some("0s"), 100), Ok(None));
+        assert_eq!(deadline(Some("0"), 100), Ok(None));
+        assert_eq!(deadline(Some("1s"), 100), Ok(Some(101)));
+        assert_eq!(deadline(Some("bogus"), 100), Err(()));
+        assert_eq!(deadline(Some("-1s"), 100), Err(()));
+        assert_eq!(deadline(Some("1s"), i64::MAX), Err(()));
     }
 
     #[test]

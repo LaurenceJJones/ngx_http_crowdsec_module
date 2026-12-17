@@ -1,0 +1,8 @@
+crowdsec_captcha_provider hcaptcha;
+crowdsec_captcha_site_key "${CAPTCHA_SITE_KEY}";
+crowdsec_captcha_secret_key "${CAPTCHA_SECRET_KEY}";
+crowdsec_captcha_signing_key "${CAPTCHA_SIGNING_KEY}";
+crowdsec_captcha_expiry 3600;
+crowdsec_captcha_fail_open on;
+crowdsec_captcha_bind_ip on;
+crowdsec_captcha_template /etc/nginx/templates/captcha.html;

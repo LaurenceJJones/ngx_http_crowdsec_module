@@ -153,18 +153,9 @@ pub fn handle_access(
     loc_conf: &LocConfig,
     main_conf: &MainConfig,
 ) -> HandlerResult {
-    if let Some(result) = crate::metrics::try_serve_metrics(request, loc_conf) {
-        return result;
-    }
-
-    // Check if module is enabled
-    match loc_conf.enabled {
-        Some(true) => {
-            // Module is enabled, proceed with IP check
-        }
-        Some(false) | None => {
-            return HandlerResult::Declined;
-        }
+    // Metrics must wait for nginx's other ACCESS handlers (allow/deny, auth).
+    if loc_conf.enabled != Some(true) || loc_conf.metrics_enabled == Some(true) {
+        return HandlerResult::Declined;
     }
 
     // Extract client IP
@@ -201,25 +192,50 @@ pub fn handle_access(
     apply_lookup_remediation(request, loc_conf, main_conf, &client_ip, &lookup)
 }
 
-/// PRECONTENT: AppSec headers/body, then any remediations deferred from ACCESS.
+/// PRECONTENT: serve metrics or inspect with AppSec after nginx access checks.
 pub fn handle_precontent(
     request: &mut Request,
     loc_conf: &LocConfig,
     main_conf: &MainConfig,
 ) -> HandlerResult {
-    match loc_conf.enabled {
-        Some(true) => {}
-        Some(false) | None => return HandlerResult::Declined,
-    }
-
     let r: *mut ngx_http_request_t = request.as_mut() as *mut _;
     let is_subrequest = unsafe { !(*r).main.is_null() && (*r).main != r };
     if is_subrequest {
         return HandlerResult::Declined;
     }
+    if let Some(result) = crate::metrics::try_serve_metrics(request, loc_conf) {
+        return result;
+    }
+    if loc_conf.enabled != Some(true) {
+        return HandlerResult::Declined;
+    }
 
+    // Reserve both the original target and nginx's normalized path across rewrites.
+    const CHALLENGE: &[u8] = b"/crowdsec-internal/challenge/";
+    let internal_challenge = request.path().as_bytes().starts_with(CHALLENGE)
+        || request.unparsed_uri().as_bytes().starts_with(CHALLENGE);
+    if internal_challenge
+        && (loc_conf.appsec_enabled != Some(true) || loc_conf.bot_challenge_enabled != Some(true))
+    {
+        return HandlerResult::Forbidden;
+    }
+    let result = enforce_precontent(request, loc_conf, main_conf, internal_challenge);
+    // Even a bypass or fail-open policy must never proxy a reserved path.
+    if internal_challenge && matches!(result, HandlerResult::Declined | HandlerResult::Error) {
+        return HandlerResult::Forbidden;
+    }
+    result
+}
+
+fn enforce_precontent(
+    request: &mut Request,
+    loc_conf: &LocConfig,
+    main_conf: &MainConfig,
+    internal_challenge: bool,
+) -> HandlerResult {
     // A deferred stream captcha may have followed AppSec in this phase. Its
     // completion must not run AppSec (and then verification) a second time.
+    let r: *mut ngx_http_request_t = request.as_mut() as *mut _;
     if let Some(result) = unsafe { captcha::body::resume_body_read(r) } {
         return result;
     }
@@ -236,8 +252,6 @@ pub fn handle_precontent(
     }
 
     let lookup = shm::lookup_ip(&client_ip);
-    let uri = request.unparsed_uri().to_str().unwrap_or("/");
-    let internal_challenge = uri.starts_with("/crowdsec-internal/challenge/");
     let captcha_passed = stream_captcha_passed(request, loc_conf, &client_ip, &lookup);
 
     if !should_run_appsec(loc_conf, &lookup, captcha_passed) && !internal_challenge {
@@ -245,8 +259,8 @@ pub fn handle_precontent(
     }
 
     let shm_ban = lookup.found && lookup.decision_type == DecisionType::Ban;
-    let appsec = crate::appsec::inspect(request, loc_conf, main_conf, shm_ban);
-    if !matches!(appsec, HandlerResult::Declined) {
+    let appsec = crate::appsec::inspect(request, loc_conf, &client_ip, internal_challenge, shm_ban);
+    if internal_challenge || !matches!(appsec, HandlerResult::Declined) {
         return appsec;
     }
 

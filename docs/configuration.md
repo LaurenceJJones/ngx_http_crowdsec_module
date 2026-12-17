@@ -53,7 +53,7 @@ All directives can be set at `http`, `server`, or `location` unless noted.
 | `crowdsec_appsec_drop_unreadable_body` | http | `off` | When `on`, temp-file / unreadable / oversized bodies are denied with the ban template. When `off`, AppSec still inspects headers (no body) |
 | `crowdsec_bot_challenge` | http, server, location | `off` | CrowdSec 1.8 bot challenge (experimental) |
 | `crowdsec_usage_metrics_interval` | http | `900` | Push bouncer metrics to LAPI (`POST /v1/usage-metrics`); `off` disables. Pending counters are flushed on worker shutdown (reload/stop). |
-| `crowdsec_metrics` | location | `off` | Expose Prometheus metrics at **this** location only (does not inherit). Pair with `crowdsec off`. |
+| `crowdsec_metrics` | location | `off` | Expose Prometheus metrics at this location after NGINX access checks. Pair with `crowdsec off` and restrict access with `allow` and `deny` or authentication. |
 
 ## Full example
 
@@ -148,7 +148,7 @@ The pool can be sized with nginx's main-context directive, for example `thread_p
 
 AppSec `captcha` responses are treated as bans: solving a stream captcha never bypasses a WAF rule. Captcha verification is supported only for LAPI stream decisions. A valid captcha cookie clears only that stream remediation. The next request is still inspected by AppSec, so a WAF ban or bot challenge still applies before the application. When AppSec allows the request, application methods and bodies pass through unchanged; only the verification submission receives a 303 redirect. An unsolved captcha (and any ban) is applied without AppSec unless `crowdsec_appsec_always` is on.
 
-Internal `/crowdsec-internal/challenge/*` paths must stay on the bouncer, not the origin. IPv4-mapped IPv6 clients (`::ffff:a.b.c.d`) are treated as IPv4 for bans, bypass, and trusted proxies.
+In locations with `crowdsec on`, the module reserves `/crowdsec-internal/challenge/*`, even for bypassed IPs. Unexpected allow responses return 403. Keep these paths in protected locations. IPv4-mapped IPv6 clients (`::ffff:a.b.c.d`) are treated as IPv4 for bans, bypass, and trusted proxies.
 
 ## Client IP behind a reverse proxy
 
@@ -213,7 +213,13 @@ NGINX master
         └── access handlers check each request
 ```
 
-After a module upgrade that changes the SHM layout, a full **stop/start** (not reload) may be required. The `cidr_prefixes` bitmap in the decision zone never shrinks after deletes (stale bits only skip empty prefix walks). See troubleshooting in the main README.
+The elected poller requests a full snapshot at startup and after a failed stream poll. After the initial retry budget, attempts continue at `crowdsec_poll_interval`. During reload and recovery, workers use the previous snapshot until the poller publishes the replacement under a single write lock. A cold start has no cached decisions. Existing deadlines continue to expire during a LAPI outage.
+
+The poller tracks decisions by numeric ID or UUID for each address. Without either identifier, records with the same address and type share the longest deadline. A missing duration has no deadline. An explicit zero expires immediately and invalid durations are logged and skipped.
+
+Allow extra memory for the elected poller's private working table. On 64-bit builds, budget about 80 bytes per configured hash slot plus per-decision records, allocation overhead and the decoded LAPI response. The startup notice reports the slot count. Other workers share the published table. Monitor `crowdsec_decision_cache_evictions_total` and raise `crowdsec_shm_size` if decisions are being evicted.
+
+Restart NGINX when replacing the module binary. A configuration reload is enough to refresh templates.
 
 ## Troubleshooting
 
@@ -234,7 +240,7 @@ Set the global log level to **`notice`** or lower (e.g. `info`, `debug`) to see 
 | Poller thread started | `notice` | Once after worker election, includes LAPI URL |
 | Initial sync complete | `notice` | Once after first successful `startup=true` poll |
 | Initial sync retry | `warn` | Each failed startup attempt before success |
-| Stream update | `notice` | Only when a poll returns **new or deleted** decisions (`new > 0` or `deleted > 0`) |
+| Stream update | `info` | Only when a poll returns **new or deleted** decisions (`new > 0` or `deleted > 0`) |
 | Stream poll failed | `warn` | HTTP/JSON errors (fail-open; nginx keeps serving) |
 | Usage-metrics push failed | `warn` | LAPI rejected or unreachable `POST /v1/usage-metrics` |
 | Poller thread stopped | `notice` | Worker shutdown |

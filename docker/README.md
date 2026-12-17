@@ -20,6 +20,8 @@ docker compose logs -f
 docker compose down
 ```
 
+The default stack starts NGINX, CrowdSec v1.8.3 with AppSec, and a small POST upstream. Both published ports bind to loopback. Captcha is optional. To enable hCaptcha, copy `.env.example` to `.env`, set both provider keys and a signing key from `openssl rand -hex 32`, then recreate the NGINX service. Leave all three values unset to run without captcha.
+
 ## Services
 
 ### CrowdSec LAPI
@@ -59,8 +61,8 @@ curl http://localhost:9090/
 # Health endpoint (CrowdSec disabled)
 curl http://localhost:9090/health
 
-# Status endpoint (CrowdSec disabled)
-curl http://localhost:9090/status
+# POST inspected by AppSec, then handled by the demo upstream (204)
+curl -i -d form=data http://localhost:9090/proxy/test
 ```
 
 ## Configuration

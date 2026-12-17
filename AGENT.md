@@ -21,7 +21,7 @@ Guidance for AI assistants working on **ngx_http_crowdsec_module** — a Rust NG
 | AppSec POST + proxy test | `scripts/test-appsec-proxy-post.sh nginx-crowdsec:test` |
 | Ubuntu/apt nginx `.so` | `scripts/build-ubuntu-module.sh` → `dist/*-ubuntu-noble.so` |
 | Debian 13/apt nginx `.so` | `scripts/build-debian-trixie-module.sh` → `dist/*-debian-trixie.so` |
-| Unit check | `docker build --target rust-builder -t nginx-crowdsec:builder -f docker/Dockerfile . && docker run --rm nginx-crowdsec:builder cargo check --tests --locked` |
+| Unit check | `docker build --target rust-builder -t nginx-crowdsec:builder -f docker/Dockerfile . && docker run --rm nginx-crowdsec:builder ./scripts/test-module.sh` |
 
 Match **NGINX ABI** to production (Debian Docker image vs Ubuntu `nginx-dev` on VPS). After `.so` swap use **`systemctl restart nginx`**, not only reload, when testing phase-handler changes.
 
@@ -52,7 +52,7 @@ Verify symbols on [docs.rs/ngx/0.5.1](https://docs.rs/ngx/0.5.1/ngx/) or registr
 | Phase | Role |
 |-------|------|
 | **ACCESS** | IP ban/captcha only. Never reads the request body except captcha POST. |
-| **PRECONTENT** | **AppSec** (headers + body via `inspect`). Deferred here when `crowdsec_appsec_always` must inspect before a ban or unsolved captcha, and whenever a solved stream captcha would otherwise skip the WAF. |
+| **PRECONTENT** | Metrics after NGINX access checks, or **AppSec** (headers + body via `inspect`). Deferred here when `crowdsec_appsec_always` must inspect before a ban or unsolved captcha, and whenever a solved stream captcha would otherwise skip the WAF. |
 
 **AppSec + request bodies** (`src/appsec.rs`, `src/request_body.rs`):
 
@@ -194,7 +194,7 @@ grep -iE 'crowdsec|appsec' /var/log/nginx/debug.log | tail -40
 | `proxy_pass http://host:port/;` | Config load / worker start | **Yes** |
 | `upstream { server host:port; }` + `proxy_pass http://name/` | Same (static server name) | **Yes** |
 | `set $u http://host; proxy_pass $u;` + `resolver …` | Per request | No |
-| `proxy_pass http://host;` + `docker run --add-host host:IP` | `/etc/hosts` at startup | No (CI pattern) |
+| `proxy_pass http://host;` + `docker run --add-host host:IP` | `/etc/hosts` at startup | No |
 
 ### Test matrix (AppSec on)
 
@@ -239,5 +239,5 @@ release: v0.3.2
 ## Known limitations
 
 - SHM layout version mismatch → full nginx restart after upgrade.
-- Captcha provider HTTP call blocks the worker briefly.
+- Captcha and AppSec HTTP calls share the default NGINX thread pool.
 - AppSec / bot challenge experimental (CrowdSec 1.8+).

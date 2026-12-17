@@ -9,7 +9,7 @@ HUBTEST_APPSEC_HOST="${HUBTEST_APPSEC_HOST:-127.0.0.1:4241}"
 CSCLI="${CSCLI:-cscli}"
 CROWDSEC="${CROWDSEC:-crowdsec}"
 NUCLEI="${NUCLEI:-nuclei}"
-RUNNER_IMAGE="${HUBTEST_RUNNER_IMAGE:-crowdsec-hubtest-runner:v1.8.1}"
+RUNNER_IMAGE="${HUBTEST_RUNNER_IMAGE:-crowdsec-hubtest-runner:v1.8.3}"
 CSCLI_CONFIG="${CSCLI_CONFIG:-${ROOT}/docker/hubtest-cscli/config.yaml}"
 USE_DOCKER="${HUBTEST_USE_DOCKER:-auto}"
 

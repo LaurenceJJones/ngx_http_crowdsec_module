@@ -1,24 +1,18 @@
 #!/usr/bin/env python3
-"""Generate a stream decisions payload with N synthetic ban entries."""
+"""Ban the load generator for preflight, then replace the ban with N cache entries."""
 
 import json
 import sys
 
 
-def main() -> None:
-    count = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-    decisions = [
-        {
-            "type": "ban",
-            "scope": "ip",
-            "value": f"203.0.{i // 256}.{i % 256}",
-            "duration": "24h",
-            "scenario": "bench",
-        }
-        for i in range(count)
-    ]
-    json.dump({"new": decisions, "deleted": []}, sys.stdout)
+def ban(ip, number):
+    return dict(id=number, type="ban", origin="cscli", scope="ip", value=ip,
+                duration="24h", scenario="bench")
 
 
-if __name__ == "__main__":
-    main()
+client = ban(sys.argv[1], 1)
+if len(sys.argv) == 2:
+    json.dump({"new": [client], "deleted": []}, sys.stdout)
+else:
+    entries = [ban(f"203.0.{i // 256}.{i % 256}", i + 2) for i in range(int(sys.argv[2]))]
+    json.dump({"new": entries, "deleted": [client]}, sys.stdout)

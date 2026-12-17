@@ -32,7 +32,6 @@ jobs:
           docker build --pull \
             --build-arg NGINX_VERSION="$NGINX_VERSION" \
             --tag "$IMAGE:${GITHUB_REF_NAME}" \
-            --tag "$IMAGE:latest" \
             --file docker/Dockerfile .
       - name: Export module and compatibility information
         run: |
@@ -64,9 +63,16 @@ jobs:
           cd dist
           sha256sum * > SHA256SUMS
       - name: Publish container
-        run: docker push --all-tags "$IMAGE"
+        id: publish
+        run: |
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            docker tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
+          prerelease: ${{ steps.publish.outputs.stable != 'true' }}

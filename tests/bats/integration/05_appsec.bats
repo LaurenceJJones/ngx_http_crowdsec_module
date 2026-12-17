@@ -34,3 +34,12 @@ setup() {
 @test "AppSec POST allow proxies body to upstream" {
   assert_http_code 204 POST http://nginx:8080/proxy/test form=data
 }
+
+@test "AppSec accepts an absolute URL with only a query and still inspects absolute paths" {
+  run client_curl_si --request-target 'https://nginx:8080?x=1' http://nginx:8080/
+  assert_success
+  assert_output --partial "200 OK"
+  run client_curl_si --request-target 'https://nginx:8080/.git/config' http://nginx:8080/
+  assert_success
+  assert_output --partial "403 Forbidden"
+}

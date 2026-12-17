@@ -9,7 +9,7 @@ services:
     container_name: cs-int-upstream
     command: python /mock/mock_upstream.py
     volumes:
-      - ../tests:/mock:ro,z
+      - ../tests/mock_upstream.py:/mock/mock_upstream.py:ro,z
     networks:
       csint_net:
         aliases:
@@ -28,7 +28,7 @@ services:
       start_period: 2s
 
   crowdsec:
-    image: crowdsecurity/crowdsec:v1.8.1
+    image: crowdsecurity/crowdsec:v1.8.3
     container_name: cs-int-crowdsec
     environment:
       COLLECTIONS: "crowdsecurity/nginx crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules"

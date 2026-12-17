@@ -1,25 +1,33 @@
 services:
   # CrowdSec LAPI
   crowdsec:
-    image: crowdsecurity/crowdsec:v1.8.1
+    image: crowdsecurity/crowdsec:v1.8.3
     container_name: crowdsec
     environment:
-      # Disable agent scenarios (we only need LAPI for testing)
-      COLLECTIONS: "crowdsecurity/nginx"
-      DISABLE_AGENT: "true"
+      COLLECTIONS: "crowdsecurity/nginx crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules"
       DISABLE_ONLINE_API: "true"
       # Register a bouncer automatically
       BOUNCER_KEY_nginx: "test-bouncer-key-12345"
     volumes:
       - crowdsec_db:/var/lib/crowdsec/data
       - crowdsec_config:/etc/crowdsec
+      - ./docker/crowdsec/acquis.d/appsec.yaml:/etc/crowdsec/acquis.d/appsec.yaml:ro,z
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "cscli", "lapi", "status"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 12
+      start_period: 90s
+    networks:
+      - crowdsec_net
+
+  upstream:
+    image: python:3.13-alpine
+    command: python /mock_upstream.py
+    volumes:
+      - ./tests/mock_upstream.py:/mock_upstream.py:ro,z
     networks:
       - crowdsec_net
 
@@ -36,10 +44,12 @@ services:
       CAPTCHA_SECRET_KEY: ${CAPTCHA_SECRET_KEY:-}
       CAPTCHA_SIGNING_KEY: ${CAPTCHA_SIGNING_KEY:-}
     ports:
-      - "9090:8080"
+      - "127.0.0.1:9090:8080"
     volumes:
-      - ./docker/nginx.conf:/etc/nginx/nginx.conf.template:ro
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf.template:ro,z
     depends_on:
+      upstream:
+        condition: service_started
       crowdsec:
         condition: service_healthy
     networks:

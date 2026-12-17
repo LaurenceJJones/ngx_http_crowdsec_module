@@ -66,7 +66,7 @@ http {
 
 ## Template Caching
 
-The module caches parsed templates by file path, so if the same template file is referenced multiple times (e.g., at http, server, and location levels), it will only be parsed once during configuration loading.
+The module caches parsed templates by file path, so if the same template file is referenced multiple times (e.g., at http, server, and location levels), it is parsed once per configuration. Reload NGINX to pick up edits at the same file path.
 
 ## Creating Custom Templates
 

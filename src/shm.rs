@@ -8,13 +8,13 @@
 //! - Dynamic capacity based on configured SHM size
 
 use crate::log::cycle_log;
+use crate::types::Decision;
 use ngx::ffi::{
-    ngx_atomic_t, ngx_int_t, ngx_rwlock_rlock, ngx_rwlock_unlock, ngx_rwlock_wlock, ngx_shm_zone_t,
-    ngx_slab_alloc_locked, ngx_slab_pool_t, ngx_str_t, NGX_OK,
+    NGX_OK, ngx_atomic_t, ngx_int_t, ngx_rwlock_rlock, ngx_rwlock_unlock, ngx_rwlock_wlock,
+    ngx_shm_zone_t, ngx_slab_alloc_locked, ngx_slab_pool_t, ngx_str_t,
 };
 use ngx::ngx_string;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,7 +38,7 @@ impl Drop for WriteLock {
     }
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -406,26 +406,6 @@ impl ShmHashEntry {
     }
 }
 
-/// Decision metadata for adding entries
-pub struct DecisionInfo<'a> {
-    pub ip: &'a IpAddr,
-    pub decision_type: DecisionType,
-    pub origin: Origin,
-    pub scenario: Option<&'a str>,
-    pub duration_secs: Option<i64>,
-}
-
-/// CIDR decision metadata
-pub struct CidrDecisionInfo<'a> {
-    pub network: &'a [u8],
-    pub family: u8,
-    pub prefix_len: u8,
-    pub decision_type: DecisionType,
-    pub origin: Origin,
-    pub scenario: Option<&'a str>,
-    pub duration_secs: Option<i64>,
-}
-
 /// Shared memory data header
 #[repr(C)]
 pub struct ShmData {
@@ -603,11 +583,7 @@ fn hash_ip(ip: &IpAddr) -> u32 {
     }
 
     // Ensure hash is >= 2 (0 = empty, 1 = tombstone)
-    if hash < 2 {
-        hash + 2
-    } else {
-        hash
-    }
+    if hash < 2 { hash + 2 } else { hash }
 }
 
 /// Hash function for CIDR entries (network address + prefix length)
@@ -631,11 +607,7 @@ fn hash_cidr(family: u8, prefix_len: u8, network: &[u8]) -> u32 {
         hash = hash.wrapping_mul(FNV_PRIME);
     }
 
-    if hash < 2 {
-        hash + 2
-    } else {
-        hash
-    }
+    if hash < 2 { hash + 2 } else { hash }
 }
 
 /// Apply netmask to IPv4 address, returning network address
@@ -853,11 +825,7 @@ fn get_shm_data() -> Option<*mut ShmData> {
     }
     unsafe {
         let data = (*zone).data as *mut ShmData;
-        if data.is_null() {
-            None
-        } else {
-            Some(data)
-        }
+        if data.is_null() { None } else { Some(data) }
     }
 }
 
@@ -881,55 +849,6 @@ unsafe fn prefix_is_present(shm_data: *mut ShmData, prefix: u8) -> bool {
             return false;
         }
         ((*shm_data).cidr_prefixes[prefix / 64] & (1u64 << (prefix % 64))) != 0
-    }
-}
-
-#[inline]
-fn cidr_params_valid(family: u8, prefix_len: u8, network: &[u8]) -> bool {
-    match family {
-        4 => prefix_len <= 32 && network.len() >= 4,
-        6 => prefix_len <= 128 && network.len() >= 16,
-        _ => false,
-    }
-}
-
-#[inline]
-unsafe fn mark_prefix_present(shm_data: *mut ShmData, prefix: u8) {
-    unsafe {
-        let prefix = prefix as usize;
-        if prefix / 64 >= (*shm_data).cidr_prefixes.len() {
-            return;
-        }
-        (*shm_data).cidr_prefixes[prefix / 64] |= 1u64 << (prefix % 64);
-    }
-}
-
-/// Find or create a scenario ID for the given scenario string
-/// Must be called with write lock held
-/// Returns scenario_id (1-based), or 0 if table is full
-unsafe fn get_or_create_scenario_id(shm_data: *mut ShmData, scenario: &str) -> u16 {
-    unsafe {
-        let scenarios = get_scenarios(shm_data);
-        let count = (*shm_data).scenario_count as usize;
-
-        // Search existing scenarios
-        for i in 0..count {
-            let entry = &*scenarios.add(i);
-            if entry.matches(scenario) {
-                return (i + 1) as u16; // 1-based ID
-            }
-        }
-
-        // Not found, add new if space available
-        if count < MAX_SCENARIOS {
-            let entry = &mut *scenarios.add(count);
-            *entry = ShmScenario::from_str(scenario);
-            (*shm_data).scenario_count += 1;
-            return (count + 1) as u16; // 1-based ID
-        }
-
-        // Table full
-        0
     }
 }
 
@@ -1045,69 +964,6 @@ unsafe fn find_slot_cidr(
             idx = (idx + 1) % capacity;
             if idx == start_idx {
                 return (idx, false);
-            }
-        }
-    }
-}
-
-/// Find first vacant slot (empty or tombstone) for insertion
-#[inline]
-unsafe fn find_vacant_slot(entries: *mut ShmHashEntry, capacity: u32, hash: u32) -> Option<u32> {
-    unsafe {
-        let mut idx = hash % capacity;
-        let start_idx = idx;
-
-        loop {
-            let entry = &*entries.add(idx as usize);
-
-            if entry.is_vacant() {
-                return Some(idx);
-            }
-
-            idx = (idx + 1) % capacity;
-            if idx == start_idx {
-                return None; // Table is full
-            }
-        }
-    }
-}
-
-/// Evict an entry in round-robin order, preferring slots whose decisions have expired.
-/// Must be called with write lock held.
-unsafe fn evict_clock(shm_data: *mut ShmData) -> Option<u32> {
-    unsafe {
-        let entries = get_entries(shm_data);
-        let capacity = (*shm_data).capacity;
-        let now = unix_now();
-        if let Some(idx) = evict_clock_matching(shm_data, entries, capacity, now, true) {
-            return Some(idx);
-        }
-        evict_clock_matching(shm_data, entries, capacity, now, false)
-    }
-}
-
-unsafe fn evict_clock_matching(
-    shm_data: *mut ShmData,
-    entries: *mut ShmHashEntry,
-    capacity: u32,
-    now: i64,
-    expired_only: bool,
-) -> Option<u32> {
-    unsafe {
-        let mut hand = (*shm_data).clock_hand;
-        let start = hand;
-        loop {
-            let entry = &mut *entries.add(hand as usize);
-            if !entry.is_vacant() && (!expired_only || entry.is_expired_at(now)) {
-                entry.mark_tombstone();
-                (*shm_data).count = (*shm_data).count.saturating_sub(1);
-                (*shm_data).eviction_count += 1;
-                (*shm_data).clock_hand = (hand + 1) % capacity;
-                return Some(hand);
-            }
-            hand = (hand + 1) % capacity;
-            if hand == start {
-                return None;
             }
         }
     }
@@ -1249,295 +1105,266 @@ unsafe fn lookup_cidr_v6(
     }
 }
 
-/// Add a decision for an individual IP to shared memory
-/// If the IP already has decisions, the new decision type is added to the bitmask
-/// and the expiry is extended if the new one is longer
-pub fn add_decision(info: &DecisionInfo) {
-    let shm_data = match get_shm_data() {
-        Some(data) => data,
-        None => return,
-    };
+#[derive(PartialEq)]
+enum DecisionId {
+    Lapi(i64),
+    Uuid(String),
+    // Older streams without IDs can only distinguish types at the same address.
+    Anonymous(String),
+}
 
-    let expires = info
-        .duration_secs
-        .map(|d| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|t| t.as_secs() as i64 + d)
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
+impl DecisionId {
+    fn from_decision(decision: &Decision) -> Self {
+        if let Some(id) = decision.id.filter(|id| *id > 0) {
+            Self::Lapi(id)
+        } else if let Some(uuid) = decision.uuid.as_ref().filter(|s| !s.is_empty()) {
+            Self::Uuid(uuid.clone())
+        } else {
+            Self::Anonymous(decision.decision_type.to_ascii_lowercase())
+        }
+    }
+}
 
-    unsafe {
-        let _w = WriteLock::acquire(&mut (*shm_data).lock);
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            // Get or create scenario ID
-            let scenario_id = info
-                .scenario
-                .map(|s| get_or_create_scenario_id(shm_data, s))
-                .unwrap_or(0);
+struct ActiveDecision {
+    id: DecisionId,
+    kind: DecisionType,
+    expires: i64,
+    origin: Origin,
+    scenario_id: u16,
+}
 
-            let hash = hash_ip(info.ip);
-            let decision_bit = info.decision_type.to_bit();
+/// Only the elected poller owns identities. Workers read one aggregate per IP or range.
+pub(crate) struct DecisionTable {
+    entries: Vec<ShmHashEntry>,
+    decisions: Vec<Vec<ActiveDecision>>,
+    scenarios: Vec<ShmScenario>,
+    changed: Vec<usize>,
+    prefixes: [u64; 3],
+    count: u32,
+    clock_hand: usize,
+    evictions: u32,
+}
 
-            let entries = get_entries(shm_data);
-            let capacity = (*shm_data).capacity;
+impl DecisionTable {
+    fn empty(capacity: usize) -> Self {
+        Self {
+            entries: vec![ShmHashEntry::empty(); capacity],
+            decisions: (0..capacity).map(|_| Vec::new()).collect(),
+            scenarios: Vec::with_capacity(MAX_SCENARIOS),
+            changed: Vec::new(),
+            prefixes: [0; 3],
+            count: 0,
+            clock_hand: 0,
+            evictions: 0,
+        }
+    }
 
-            // Check if already exists
-            let (idx, found) = find_slot_ip(entries, capacity, hash, info.ip);
+    pub(crate) fn from_zone() -> Option<Self> {
+        let data = get_shm_data()?;
+        unsafe {
+            let mut table = Self::empty((*data).capacity as usize);
+            // Keep IDs stable for requests that already looked up a scenario.
+            let _lock = WriteLock::acquire(&raw mut (*data).lock);
+            table
+                .scenarios
+                .extend_from_slice(std::slice::from_raw_parts(
+                    get_scenarios(data),
+                    (*data).scenario_count as usize,
+                ));
+            Some(table)
+        }
+    }
 
-            if found {
-                // Merge with existing entry - add decision type to bitmask
-                let entry = &mut *entries.add(idx as usize);
-                entry.prune_expired(unix_now());
-                if !entry.has_decisions() {
-                    entry.mark_tombstone();
-                    (*shm_data).count = (*shm_data).count.saturating_sub(1);
-                } else {
-                    entry
-                        .expires
-                        .merge(entry.decision_types, decision_bit, expires);
-                    entry.decision_types |= decision_bit;
-                    entry.origin = info.origin as u8;
-                    if scenario_id != 0 {
-                        entry.scenario_id = scenario_id;
-                    }
-                    (*shm_data).version += 1;
-                    return;
-                }
-            }
+    fn scenario_id(&mut self, scenario: &str) -> u16 {
+        if let Some(index) = self.scenarios.iter().position(|s| s.matches(scenario)) {
+            return (index + 1) as u16;
+        }
+        if self.scenarios.len() == MAX_SCENARIOS {
+            return 0;
+        }
+        self.scenarios.push(ShmScenario::from_str(scenario));
+        self.scenarios.len() as u16
+    }
 
-            // Build new entry
-            let mut new_entry = ShmHashEntry::empty();
-            new_entry.hash = hash;
-            new_entry.decision_types = decision_bit;
-            new_entry.origin = info.origin as u8;
-            new_entry.expires.merge(0, decision_bit, expires);
-            new_entry.scenario_id = scenario_id;
-            new_entry.flags = 0;
-
-            match info.ip {
+    /// Resolve the address once for both additions and removals.
+    fn key(value: &str) -> Option<ShmHashEntry> {
+        let mut entry = ShmHashEntry::empty();
+        if let Ok(ip) = value.parse::<IpAddr>() {
+            let ip = crate::realip::canonicalize_ip(ip);
+            entry.hash = hash_ip(&ip);
+            match ip {
                 IpAddr::V4(v4) => {
-                    new_entry.family = 4;
-                    new_entry.prefix_len = 32;
-                    new_entry.addr[..4].copy_from_slice(&v4.octets());
+                    entry.family = 4;
+                    entry.prefix_len = 32;
+                    entry.addr[..4].copy_from_slice(&v4.octets());
                 }
                 IpAddr::V6(v6) => {
-                    new_entry.family = 6;
-                    new_entry.prefix_len = 128;
-                    new_entry.addr.copy_from_slice(&v6.octets());
+                    entry.family = 6;
+                    entry.prefix_len = 128;
+                    entry.addr = v6.octets();
                 }
             }
-
-            // Find vacant slot for insertion
-            let slot = match find_vacant_slot(entries, capacity, hash) {
-                Some(s) => s,
-                None => match evict_clock(shm_data) {
-                    Some(evicted) => evicted,
-                    None => {
-                        crowdsec_warn!(cycle_log(), "crowdsec: hash table full, cannot add entry");
-                        return;
-                    }
-                },
-            };
-
-            let entry = &mut *entries.add(slot as usize);
-            *entry = new_entry;
-            (*shm_data).count += 1;
-            (*shm_data).version += 1;
-        }));
-    }
-}
-
-/// Add a CIDR range decision to shared memory
-/// If the CIDR already has decisions, the new decision type is added to the bitmask
-pub fn add_cidr_decision(info: &CidrDecisionInfo) {
-    if !cidr_params_valid(info.family, info.prefix_len, info.network) {
-        return;
+        } else {
+            let (network, family, prefix_len) = parse_cidr(value)?;
+            entry.hash = hash_cidr(family, prefix_len, &network);
+            entry.family = family;
+            entry.prefix_len = prefix_len;
+            entry.addr = network;
+            entry.flags = FLAG_IS_CIDR;
+        }
+        Some(entry)
     }
 
-    let shm_data = match get_shm_data() {
-        Some(data) => data,
-        None => return,
-    };
+    /// Probe past tombstones before reusing the first vacant slot.
+    fn slot(&self, key: &ShmHashEntry) -> (Option<usize>, bool) {
+        let start = key.hash as usize % self.entries.len();
+        let mut vacant = None;
+        for i in (start..self.entries.len()).chain(0..start) {
+            let row = &self.entries[i];
+            if row.is_vacant() {
+                vacant.get_or_insert(i);
+                if row.is_empty() {
+                    break;
+                }
+            } else if row.hash == key.hash
+                && row.family == key.family
+                && row.prefix_len == key.prefix_len
+                && row.flags == key.flags
+                && row.addr == key.addr
+            {
+                return (Some(i), true);
+            }
+        }
+        (vacant, false)
+    }
 
-    let expires = info
-        .duration_secs
-        .map(|d| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|t| t.as_secs() as i64 + d)
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
+    fn evict(&mut self, now: i64) -> usize {
+        let i = (self.clock_hand..self.entries.len())
+            .chain(0..self.clock_hand)
+            .find(|&i| self.entries[i].is_expired_at(now))
+            .unwrap_or(self.clock_hand);
+        self.clock_hand = (i + 1) % self.entries.len();
+        self.evictions = self.evictions.saturating_add(1);
+        self.decisions[i] = Vec::new();
+        self.count -= 1;
+        i
+    }
 
-    unsafe {
-        let _w = WriteLock::acquire(&mut (*shm_data).lock);
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            mark_prefix_present(shm_data, info.prefix_len);
+    /// None removes an identity, Some(0) keeps an unlimited deadline.
+    pub(crate) fn update(
+        &mut self,
+        value: &str,
+        decision: &Decision,
+        kind: DecisionType,
+        expires: Option<i64>,
+        now: i64,
+    ) -> Result<(), ()> {
+        let mut entry = Self::key(value).ok_or(())?;
+        let (slot, found) = self.slot(&entry);
+        if !found && expires.is_none() {
+            return Ok(());
+        }
 
-            let scenario_id = info
+        let i = slot.unwrap_or_else(|| self.evict(now));
+        let id = DecisionId::from_decision(decision);
+        // Without an ID a shorter duplicate must not shorten another ban.
+        if let (DecisionId::Anonymous(_), Some(end)) = (&id, expires) {
+            if self.decisions[i]
+                .iter()
+                .any(|d| d.id == id && (d.expires == 0 || (end != 0 && d.expires >= end)))
+            {
+                return Ok(());
+            }
+        }
+        self.decisions[i].retain(|d| d.id != id && (d.expires == 0 || d.expires > now));
+
+        if let Some(expires) = expires {
+            let scenario_id = decision
                 .scenario
-                .map(|s| get_or_create_scenario_id(shm_data, s))
-                .unwrap_or(0);
+                .as_deref()
+                .map_or(0, |s| self.scenario_id(s));
+            let records = &mut self.decisions[i];
+            if records.capacity() == 0 {
+                records.reserve_exact(1);
+            }
+            records.push(ActiveDecision {
+                id,
+                kind,
+                expires,
+                origin: decision
+                    .origin
+                    .as_deref()
+                    .map_or(Origin::Unknown, Origin::from_str),
+                scenario_id,
+            });
+            if !found {
+                self.count += 1;
+            }
+            if entry.is_cidr() {
+                let prefix = entry.prefix_len as usize;
+                self.prefixes[prefix / 64] |= 1u64 << (prefix % 64);
+            }
+        }
 
-            let hash = hash_cidr(info.family, info.prefix_len, info.network);
-            let decision_bit = info.decision_type.to_bit();
-
-            let entries = get_entries(shm_data);
-            let capacity = (*shm_data).capacity;
-
-            let (idx, found) = find_slot_cidr(
-                entries,
-                capacity,
-                hash,
-                info.family,
-                info.prefix_len,
-                info.network,
-            );
-
-            if found {
-                let entry = &mut *entries.add(idx as usize);
-                entry.prune_expired(unix_now());
-                if !entry.has_decisions() {
-                    entry.mark_tombstone();
-                    (*shm_data).count = (*shm_data).count.saturating_sub(1);
-                } else {
-                    entry
-                        .expires
-                        .merge(entry.decision_types, decision_bit, expires);
-                    entry.decision_types |= decision_bit;
-                    entry.origin = info.origin as u8;
-                    if scenario_id != 0 {
-                        entry.scenario_id = scenario_id;
-                    }
-                    (*shm_data).version += 1;
-                    return;
+        if self.decisions[i].is_empty() {
+            entry.mark_tombstone();
+            self.decisions[i] = Vec::new();
+            self.count -= 1;
+        } else {
+            for d in &self.decisions[i] {
+                let bit = d.kind.to_bit();
+                entry.expires.merge(entry.decision_types, bit, d.expires);
+                entry.decision_types |= bit;
+                if entry.decision_type() == d.kind {
+                    entry.origin = d.origin as u8;
+                    entry.scenario_id = d.scenario_id;
                 }
             }
-
-            let mut new_entry = ShmHashEntry::empty();
-            new_entry.hash = hash;
-            new_entry.family = info.family;
-            new_entry.prefix_len = info.prefix_len;
-            new_entry.decision_types = decision_bit;
-            new_entry.origin = info.origin as u8;
-            new_entry.expires.merge(0, decision_bit, expires);
-            new_entry.scenario_id = scenario_id;
-            new_entry.flags = FLAG_IS_CIDR;
-
-            let len = if info.family == 4 { 4 } else { 16 };
-            let Some(bytes) = info.network.get(..len) else {
-                return;
-            };
-            new_entry.addr[..len].copy_from_slice(bytes);
-
-            let slot = match find_vacant_slot(entries, capacity, hash) {
-                Some(s) => s,
-                None => match evict_clock(shm_data) {
-                    Some(evicted) => evicted,
-                    None => {
-                        crowdsec_warn!(
-                            cycle_log(),
-                            "crowdsec: hash table full, cannot add CIDR entry"
-                        );
-                        return;
-                    }
-                },
-            };
-
-            let entry = &mut *entries.add(slot as usize);
-            *entry = new_entry;
-            (*shm_data).count += 1;
-            (*shm_data).version += 1;
-        }));
-    }
-}
-
-/// Remove a specific decision type for an IP from shared memory
-/// Only removes the entry entirely if no decision types remain
-pub fn remove_decision_type(ip: &IpAddr, decision_type: DecisionType) {
-    let shm_data = match get_shm_data() {
-        Some(data) => data,
-        None => return,
-    };
-
-    unsafe {
-        let _w = WriteLock::acquire(&mut (*shm_data).lock);
-
-        let entries = get_entries(shm_data);
-        let capacity = (*shm_data).capacity;
-        let hash = hash_ip(ip);
-
-        let (idx, found) = find_slot_ip(entries, capacity, hash, ip);
-
-        if found {
-            let entry = &mut *entries.add(idx as usize);
-            entry.prune_expired(unix_now());
-            entry.remove_decision_type(decision_type);
-
-            if !entry.has_decisions() {
-                entry.mark_tombstone();
-                (*shm_data).count = (*shm_data).count.saturating_sub(1);
-            }
-            (*shm_data).version += 1;
         }
-    }
-}
 
-/// Remove a specific decision type for a CIDR range from shared memory
-pub fn remove_cidr_decision_type(
-    family: u8,
-    prefix_len: u8,
-    network: &[u8],
-    decision_type: DecisionType,
-) {
-    let shm_data = match get_shm_data() {
-        Some(data) => data,
-        None => return,
-    };
-
-    unsafe {
-        let _w = WriteLock::acquire(&mut (*shm_data).lock);
-
-        let entries = get_entries(shm_data);
-        let capacity = (*shm_data).capacity;
-        let hash = hash_cidr(family, prefix_len, network);
-
-        let (idx, found) = find_slot_cidr(entries, capacity, hash, family, prefix_len, network);
-
-        if found {
-            let entry = &mut *entries.add(idx as usize);
-            entry.prune_expired(unix_now());
-            entry.remove_decision_type(decision_type);
-
-            if !entry.has_decisions() {
-                entry.mark_tombstone();
-                (*shm_data).count = (*shm_data).count.saturating_sub(1);
-            }
-            (*shm_data).version += 1;
+        self.entries[i] = entry;
+        if self.changed.len() < self.entries.len() {
+            self.changed.push(i);
         }
+        Ok(())
     }
-}
 
-/// Clear all entries from shared memory
-pub fn clear_all() {
-    let shm_data = match get_shm_data() {
-        Some(data) => data,
-        None => return,
-    };
-
-    unsafe {
-        let _w = WriteLock::acquire(&mut (*shm_data).lock);
-
-        let entries = get_entries(shm_data);
-        let capacity = (*shm_data).capacity as usize;
-
-        ptr::write_bytes(entries, 0, capacity);
-        (*shm_data).count = 0;
-        (*shm_data).clock_hand = 0;
-        (*shm_data).cidr_prefixes = [0; 3];
-        (*shm_data).version += 1;
+    /// Publish only a fully prepared snapshot or delta. Readers hold the same zone lock.
+    pub(crate) fn publish(&mut self, startup: bool) -> Result<(), ()> {
+        if !startup && self.changed.is_empty() {
+            return Ok(());
+        }
+        let data = get_shm_data().ok_or(())?;
+        unsafe {
+            if (*data).capacity as usize != self.entries.len() {
+                return Err(());
+            }
+            let _lock = WriteLock::acquire(&raw mut (*data).lock);
+            let entries = get_entries(data);
+            if startup || self.changed.len() == self.entries.len() {
+                ptr::copy_nonoverlapping(self.entries.as_ptr(), entries, self.entries.len());
+            } else {
+                for &i in &self.changed {
+                    *entries.add(i) = self.entries[i];
+                }
+            }
+            if self.scenarios.len() > (*data).scenario_count as usize {
+                ptr::copy_nonoverlapping(
+                    self.scenarios.as_ptr(),
+                    get_scenarios(data),
+                    self.scenarios.len(),
+                );
+                (*data).scenario_count = self.scenarios.len() as u16;
+            }
+            (*data).cidr_prefixes = self.prefixes;
+            (*data).count = self.count;
+            (*data).clock_hand = self.clock_hand as u32;
+            (*data).eviction_count = (*data).eviction_count.saturating_add(self.evictions);
+            (*data).version = (*data).version.wrapping_add(1);
+        }
+        self.evictions = 0;
+        self.changed.clear();
+        Ok(())
     }
 }
 
@@ -1744,11 +1571,7 @@ fn get_metrics_shm() -> Option<*mut MetricsShm> {
     }
     unsafe {
         let data = (*zone).data.cast::<MetricsShm>();
-        if data.is_null() {
-            None
-        } else {
-            Some(data)
-        }
+        if data.is_null() { None } else { Some(data) }
     }
 }
 
@@ -2038,14 +1861,106 @@ mod tests {
     }
 
     #[test]
-    fn cidr_params_reject_short_or_bad_family() {
-        assert!(cidr_params_valid(4, 24, &[192, 168, 1, 0]));
-        assert!(!cidr_params_valid(4, 24, &[192, 168, 1]));
-        assert!(!cidr_params_valid(4, 33, &[192, 168, 1, 0]));
-        assert!(cidr_params_valid(6, 32, &[0u8; 16]));
-        assert!(!cidr_params_valid(6, 32, &[0u8; 15]));
-        assert!(!cidr_params_valid(6, 129, &[0u8; 16]));
-        assert!(!cidr_params_valid(0, 24, &[192, 168, 1, 0]));
+    fn decision_key_rejects_invalid_cidrs() {
+        assert!(DecisionTable::key("192.0.2.1/33").is_none());
+        assert!(DecisionTable::key("2001:db8::/129").is_none());
+        assert!(DecisionTable::key("not-an-ip/0").is_none());
+    }
+
+    #[test]
+    fn deleting_one_ban_recomputes_the_remaining_deadlines() {
+        for address in ["192.0.2.1", "192.0.2.0/24", "2001:db8::/32"] {
+            let mut table = DecisionTable::empty(4);
+            let mut decision: Decision =
+                serde_json::from_str(r#"{"id":1,"type":"ban","origin":"cscli"}"#).unwrap();
+            table
+                .update(address, &decision, DecisionType::Ban, Some(200), 100)
+                .unwrap();
+            decision.id = Some(2);
+            decision.origin = Some("crowdsec".into());
+            table
+                .update(address, &decision, DecisionType::Ban, Some(0), 100)
+                .unwrap();
+            table
+                .update(address, &decision, DecisionType::Ban, None, 110)
+                .unwrap();
+            table
+                .update(address, &decision, DecisionType::Ban, None, 110)
+                .unwrap();
+
+            let (slot, found) = table.slot(&DecisionTable::key(address).unwrap());
+            assert!(found);
+            let row = table.entries[slot.unwrap()];
+            assert_eq!(row.decision_type_at(199), DecisionType::Ban);
+            assert_eq!(row.origin(), Origin::Cscli);
+            assert!(row.is_expired_at(200));
+            assert_eq!(table.count, 1);
+        }
+    }
+
+    #[test]
+    fn uuid_and_idless_decisions_remain_independent() {
+        let mut table = DecisionTable::empty(1);
+        let address = "192.0.2.1";
+        let mut decision: Decision = serde_json::from_str(r#"{"uuid":"a","type":"ban"}"#).unwrap();
+        table
+            .update(address, &decision, DecisionType::Ban, Some(150), 100)
+            .unwrap();
+        decision.uuid = Some("b".into());
+        table
+            .update(address, &decision, DecisionType::Ban, Some(170), 100)
+            .unwrap();
+        table
+            .update(address, &decision, DecisionType::Ban, None, 100)
+            .unwrap();
+        decision.uuid = None;
+        decision.decision_type = "captcha".into();
+        table
+            .update(address, &decision, DecisionType::Captcha, Some(200), 100)
+            .unwrap();
+        assert_eq!(table.entries[0].decision_type_at(149), DecisionType::Ban);
+        assert_eq!(
+            table.entries[0].decision_type_at(150),
+            DecisionType::Captcha
+        );
+        table
+            .update(address, &decision, DecisionType::Captcha, None, 160)
+            .unwrap();
+        assert_eq!(table.count, 0);
+        assert!(table.entries[0].is_tombstone());
+    }
+
+    #[test]
+    fn anonymous_overlaps_keep_the_longest_deadline() {
+        let mut table = DecisionTable::empty(1);
+        let decision: Decision = serde_json::from_str(r#"{"type":"ban"}"#).unwrap();
+        for end in [200, 150, 180] {
+            table
+                .update("192.0.2.1", &decision, DecisionType::Ban, Some(end), 100)
+                .unwrap();
+        }
+        assert_eq!(table.entries[0].expires.ban, 200);
+        assert_eq!(table.decisions[0].len(), 1);
+    }
+
+    #[test]
+    fn evicting_a_slot_forgets_its_identities() {
+        let mut table = DecisionTable::empty(1);
+        let mut decision: Decision = serde_json::from_str(r#"{"id":1,"type":"ban"}"#).unwrap();
+        table
+            .update("192.0.2.1", &decision, DecisionType::Ban, Some(0), 100)
+            .unwrap();
+        decision.id = Some(2);
+        table
+            .update("192.0.2.2", &decision, DecisionType::Ban, Some(110), 100)
+            .unwrap();
+        table
+            .update("192.0.2.2", &decision, DecisionType::Ban, Some(120), 100)
+            .unwrap();
+        assert_eq!(table.decisions[0].len(), 1);
+        assert_eq!(table.entries[0].expires.ban, 120);
+        assert_eq!(table.count, 1);
+        assert_eq!(table.evictions, 1);
     }
 
     #[test]

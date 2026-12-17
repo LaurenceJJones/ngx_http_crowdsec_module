@@ -5,7 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.4] - 2026-12-17
+
+Restart NGINX after replacing the module binary. A configuration reload picks up subsequent template changes.
+
+### Security
+
+- Updated `serde_json` to 1.0.157 ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html), [0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)) and `url` to 2.5.9 ([RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html)). Replaced the yanked Serde 1.0.229 packages with 1.0.230.
+
+### Fixed
+
+- AppSec receives `/?query` for absolute URLs with an empty path, preventing false 403 responses from CrowdSec 1.8.3 ([#4885](https://github.com/crowdsecurity/crowdsec/issues/4885)).
+- The LAPI poller keeps requesting a full snapshot after failed startup retries or a lost stream update. Workers see the previous cache until the next complete snapshot is ready.
+- Deleting a decision preserves other bans or captchas for the same IP or range. An explicit zero duration expires immediately. Invalid durations are logged and skipped.
+- NGINX access rules run before the Prometheus response. Reserved challenge paths in protected locations no longer reach the upstream on an unexpected allow.
+- NGINX rereads ban and captcha templates on reload. AppSec reuses connections after small allow responses.
+- The Docker demo starts without captcha keys and includes the AppSec listener and POST upstream. Demo ports bind to loopback.
+- Only stable version tags publish the Docker `latest` tag.
+
+### Changed
+
+- Docker and CI use CrowdSec v1.8.3. The builder runs the full Rust test suite against the compiled NGINX objects.
+- The benchmark checks enforcement and counts AppSec calls during load. The earlier rewrite-phase responses skipped enforcement, so the old results are invalid.
+- The shared-memory layout is unchanged. The elected poller now holds a private working copy of the decision table. See [memory sizing](docs/configuration.md#architecture).
 
 ## [0.5.3] - 2026-11-06
 

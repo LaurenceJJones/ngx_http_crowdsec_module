@@ -27,10 +27,11 @@ jobs:
           token: ${{ github.token }}
       - name: Build and test module image
         run: docker build --pull --tag nginx-crowdsec:test --file docker/Dockerfile .
-      - name: Run unit tests in builder image
+      - name: Inspect and proxy POST bodies with the default configuration
+        run: ./scripts/test-appsec-proxy-post.sh nginx-crowdsec:test
+      - name: Build the test runner
         run: |
           docker build --pull --target rust-builder -t nginx-crowdsec:builder --file docker/Dockerfile .
-          docker run --rm nginx-crowdsec:builder cargo test --manifest-path tests/unit/Cargo.toml --locked
       - name: Run asynchronous verification regressions
         run: docker run --rm --add-host api.hcaptcha.com:127.0.0.1 nginx-crowdsec:builder python3 tests/regression.py --captcha-stall
       - name: Validate NGINX and decision enforcement

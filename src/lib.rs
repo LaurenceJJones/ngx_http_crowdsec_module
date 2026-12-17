@@ -38,7 +38,7 @@ use ngx::http::{
     HttpModule, HttpModuleLocationConf, HttpModuleMainConf, Merge, MergeConfigError,
     NgxHttpCoreModule, Request,
 };
-use ngx::{http_request_handler, ngx_modules};
+use ngx::http_request_handler;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -330,7 +330,7 @@ pub static mut ngx_http_crowdsec_module: ngx_module_t = ngx_module_t {
 
 // Export modules for dynamic loading
 #[cfg(feature = "export-modules")]
-ngx_modules!(ngx_http_crowdsec_module);
+ngx::ngx_modules!(ngx_http_crowdsec_module);
 
 #[cfg(test)]
 mod tests {
